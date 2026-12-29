@@ -9,8 +9,8 @@
 //! before this flattening in the `build` flow, so a program that reaches here
 //! only imports public names.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::ast::{Block, CatchClause, Expr, FnProto, MatchArm, Pattern, Program, Stmt, Vis};
@@ -23,7 +23,8 @@ use crate::diagnostics::{Diagnostic, Phase, Span};
 pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program, Diagnostic> {
     let mut out: Vec<Stmt> = Vec::new();
     let mut done: HashSet<PathBuf> = HashSet::new();
-    let mut done_aliased: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut aliased_modules: HashMap<PathBuf, (String, OwnTops)> = HashMap::new();
+    let mut emitted_bindings: HashSet<(PathBuf, String)> = HashSet::new();
     // A Vec, not a HashSet: the cycle diagnostic prints the chain in order.
     // Import depth is tiny, so `contains` being O(n) does not matter.
     let mut in_progress: Vec<PathBuf> = Vec::new();
@@ -33,20 +34,62 @@ pub fn flatten_imports(program: &Program, importer_file: &str) -> Result<Program
     in_progress.push(crate::modules::canonical_key(&PathBuf::from(importer_file)));
     let mut parsed_cache = crate::modules::ParsedModuleCache::default();
     let mut priv_counter = 0usize;
+    let mut mod_counter = 0usize;
+    let mut ns_counter = 0usize;
+    let root_renames: HashMap<String, String> = HashMap::new();
     flatten_stmts(
         &program.stmts,
         importer_file,
         &mut out,
         &mut done,
-        &mut done_aliased,
+        &mut aliased_modules,
+        &mut emitted_bindings,
         &mut in_progress,
         &mut parsed_cache,
         &mut priv_counter,
+        &mut mod_counter,
+        &mut ns_counter,
+        &root_renames,
     )?;
     Ok(Program {
         stmts: out,
         strict_types: program.strict_types,
     })
+}
+
+/// Allocate unique program-wide names for every aliased/selective import
+/// declared directly inside an imported module so two modules using the same
+/// alias name (e.g. `import "a1" as x;` and `import "a2" as x;`) never collide
+/// in the flattened AOT program (`BUG-002`). The entry program's own aliases
+/// stay unmangled.
+fn collect_module_import_renames(
+    stmts: &[Stmt],
+    ns_counter: &mut usize,
+) -> HashMap<String, String> {
+    let mut renames = HashMap::new();
+    for s in stmts {
+        if let Stmt::Import {
+            alias: Some(alias_name),
+            ..
+        } = s
+        {
+            if let Some(sels) = crate::modules::parse_import_selections(alias_name) {
+                for (_, loc) in sels {
+                    if !renames.contains_key(&loc) {
+                        renames.insert(loc.clone(), format!("__ns_{}_{}", *ns_counter, loc));
+                        *ns_counter += 1;
+                    }
+                }
+            } else if !renames.contains_key(alias_name) {
+                renames.insert(
+                    alias_name.clone(),
+                    format!("__ns_{}_{}", *ns_counter, alias_name),
+                );
+                *ns_counter += 1;
+            }
+        }
+    }
+    renames
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -55,10 +98,14 @@ fn flatten_stmts(
     importer_file: &str,
     out: &mut Vec<Stmt>,
     done: &mut HashSet<PathBuf>,
-    done_aliased: &mut HashSet<(PathBuf, String)>,
+    aliased_modules: &mut HashMap<PathBuf, (String, OwnTops)>,
+    emitted_bindings: &mut HashSet<(PathBuf, String)>,
     in_progress: &mut Vec<PathBuf>,
     parsed_cache: &mut crate::modules::ParsedModuleCache,
     priv_counter: &mut usize,
+    mod_counter: &mut usize,
+    ns_counter: &mut usize,
+    current_renames: &HashMap<String, String>,
 ) -> Result<(), Diagnostic> {
     // COMP-01: pre-parse sibling imports concurrently before deterministic
     // topological flattening.
@@ -92,103 +139,127 @@ fn flatten_stmts(
                 )?
                 .path;
                 let canon = crate::modules::canonical_key(&resolved);
-                let key = (canon.clone(), alias_name.clone());
-                if done_aliased.contains(&key) {
-                    continue;
-                }
-                if in_progress.contains(&canon) {
-                    // Same phase + message as the tree and the VM.
-                    let chain = crate::modules::cycle_chain(in_progress);
-                    return Err(Diagnostic::new(
-                        Phase::Semantic,
-                        crate::modules::circular_import_message(&chain, path),
-                    ));
-                }
-                let resolved_str = resolved.to_string_lossy().to_string();
-                let module: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
-                    Arc::clone(cached)
-                } else {
-                    // `read_module_source`, not `fs::read_to_string`: an embedded
-                    // module's path is the synthetic `<stdlib>/name.matrix` marker,
-                    // which only this reader understands.
-                    let src = crate::modules::read_module_source(&resolved).map_err(|e| {
-                        Diagnostic::new(Phase::Semantic, format!("cannot import '{}': {}", path, e))
-                    })?;
-                    let file_id: Arc<str> = Arc::from(resolved_str.as_str());
-                    let p = Arc::new(crate::parser::parse_file(&src, file_id)?);
-                    parsed_cache.insert(canon.clone(), Arc::clone(&p));
-                    p
-                };
-                crate::semantic::check_file(&module, false, &resolved_str)?;
-                let lowered = crate::lower::lower(&module);
-                // The namespace's export set is the module's OWN top-level
-                // declarations, collected BEFORE nested flattening: a module
-                // that plain-imports another does not re-export that module's
-                // names (the tree/VM build the namespace from the module's
-                // declared exports, so `mid.LIB_TAG` is an error when `mid_mod`
-                // merely plain-imports `mod_lib`). Mangling used to scan the
-                // flattened list, where those transitive declarations sit, and
-                // both exported them through the namespace map and prefixed
-                // their definitions as if they were the module's own.
-                let own_tops = own_top_decls(&lowered.stmts);
-                // The selection index is captured BEFORE the walk: nested
-                // aliased imports grow `done_aliased` during it, and the
-                // prefix baked into the mangled definitions must match the one
-                // the bindings below reference.
-                let sel_idx = done_aliased.len();
                 let selections = crate::modules::parse_import_selections(alias_name);
-                let (sel_mode, prefix) = if selections.is_some() {
-                    (true, format!("__sel_{}_", sel_idx))
-                } else {
-                    (false, format!("__mod_{}_", alias_name))
-                };
-                in_progress.push(canon.clone());
-                let mut scopes: Vec<HashSet<String>> = Vec::new();
-                for s in &lowered.stmts {
-                    if matches!(s, Stmt::Import { .. }) {
-                        // A nested plain import is flattened unprefixed into
-                        // the program: the module's own code resolves those
-                        // names globally, exactly like the tree/VM paths, and
-                        // the dedup sets make a later import of the same
-                        // module a no-op.
-                        flatten_stmts(
-                            std::slice::from_ref(s),
-                            &resolved_str,
-                            out,
-                            done,
-                            done_aliased,
-                            in_progress,
-                            parsed_cache,
-                            priv_counter,
-                        )?;
-                    } else if let Stmt::Fn(p) = s {
-                        if p.is_extern {
-                            let rewritten = rewrite_extern_fn(p, &prefix, &own_tops.names);
-                            out.push(Stmt::Fn(Box::new(rewritten.clone())));
-                            if let Some(wrapper) = extern_alias_wrapper(&rewritten, &prefix) {
-                                out.push(Stmt::Fn(Box::new(wrapper)));
+                if !aliased_modules.contains_key(&canon) {
+                    if in_progress.contains(&canon) {
+                        // Same phase + message as the tree and the VM.
+                        let chain = crate::modules::cycle_chain(in_progress);
+                        return Err(Diagnostic::new(
+                            Phase::Semantic,
+                            crate::modules::circular_import_message(&chain, path),
+                        ));
+                    }
+                    let resolved_str = resolved.to_string_lossy().to_string();
+                    let module: Arc<Program> = if let Some(cached) = parsed_cache.get(&canon) {
+                        Arc::clone(cached)
+                    } else {
+                        // `read_module_source`, not `fs::read_to_string`: an embedded
+                        // module's path is the synthetic `<stdlib>/name.matrix` marker,
+                        // which only this reader understands.
+                        let src = crate::modules::read_module_source(&resolved).map_err(|e| {
+                            Diagnostic::new(
+                                Phase::Semantic,
+                                format!("cannot import '{}': {}", path, e),
+                            )
+                        })?;
+                        let file_id: Arc<str> = Arc::from(resolved_str.as_str());
+                        let p = Arc::new(crate::parser::parse_file(&src, file_id)?);
+                        parsed_cache.insert(canon.clone(), Arc::clone(&p));
+                        p
+                    };
+                    crate::semantic::check_file(&module, false, &resolved_str)?;
+                    let lowered = crate::lower::lower(&module);
+                    // The namespace's export set is the module's OWN top-level
+                    // declarations, collected BEFORE nested flattening: a module
+                    // that plain-imports another does not re-export that module's
+                    // names (the tree/VM build the namespace from the module's
+                    // declared exports, so `mid.LIB_TAG` is an error when `mid_mod`
+                    // merely plain-imports `mod_lib`).
+                    let own_tops = own_top_decls(&lowered.stmts);
+                    // Unique canonical module prefix (BUG-002): never derived from
+                    // the caller's alias so two files importing different modules
+                    // under the same alias never collide, and one module imported
+                    // under two aliases shares a single instance.
+                    let mod_prefix = format!("__mod_{}_", *mod_counter);
+                    *mod_counter += 1;
+                    let child_renames = collect_module_import_renames(&lowered.stmts, ns_counter);
+                    in_progress.push(canon.clone());
+                    let mut scopes: Vec<HashSet<String>> = Vec::new();
+                    for s in &lowered.stmts {
+                        if matches!(s, Stmt::Import { .. }) {
+                            flatten_stmts(
+                                std::slice::from_ref(s),
+                                &resolved_str,
+                                out,
+                                done,
+                                aliased_modules,
+                                emitted_bindings,
+                                in_progress,
+                                parsed_cache,
+                                priv_counter,
+                                mod_counter,
+                                ns_counter,
+                                &child_renames,
+                            )?;
+                        } else if let Stmt::Fn(p) = s {
+                            if p.is_extern {
+                                let rewritten = rewrite_extern_fn(
+                                    p,
+                                    &mod_prefix,
+                                    &own_tops.names,
+                                    &child_renames,
+                                );
+                                out.push(Stmt::Fn(Box::new(rewritten.clone())));
+                                if let Some(wrapper) = extern_alias_wrapper(&rewritten, &mod_prefix)
+                                {
+                                    out.push(Stmt::Fn(Box::new(wrapper)));
+                                }
+                            } else {
+                                out.push(rewrite_top_stmt(
+                                    s,
+                                    &mod_prefix,
+                                    &own_tops.names,
+                                    &child_renames,
+                                    &mut scopes,
+                                ));
                             }
                         } else {
-                            out.push(rewrite_top_stmt(s, &prefix, &own_tops.names, &mut scopes));
+                            out.push(rewrite_top_stmt(
+                                s,
+                                &mod_prefix,
+                                &own_tops.names,
+                                &child_renames,
+                                &mut scopes,
+                            ));
                         }
-                    } else {
-                        out.push(rewrite_top_stmt(s, &prefix, &own_tops.names, &mut scopes));
                     }
+                    in_progress.retain(|p| p != &canon);
+                    aliased_modules.insert(canon.clone(), (mod_prefix, own_tops));
                 }
-                in_progress.retain(|p| p != &canon);
-                done_aliased.insert(key);
-                if sel_mode {
+                let (mod_prefix, own_tops) = aliased_modules.get(&canon).unwrap();
+                if let Some(sels) = selections {
                     // `import { a, b as c } from "m";`: bind each selected own
-                    // export to its local name.
+                    // export to its (module-scoped) local name.
                     append_selection_bindings(
                         out,
-                        &prefix,
-                        &own_tops,
-                        selections.as_deref().unwrap(),
+                        mod_prefix,
+                        own_tops,
+                        &sels,
+                        current_renames,
+                        &canon,
+                        emitted_bindings,
                         span,
                     );
                 } else {
-                    out.push(build_namespace_const(alias_name, &own_tops, span));
+                    let bound_name = current_renames
+                        .get(alias_name)
+                        .map(String::as_str)
+                        .unwrap_or(alias_name.as_str());
+                    if emitted_bindings.insert((canon.clone(), bound_name.to_string())) {
+                        out.push(build_namespace_const(
+                            bound_name, alias_name, mod_prefix, own_tops, span,
+                        ));
+                    }
                 }
                 continue;
             }
@@ -228,24 +299,34 @@ fn flatten_stmts(
             // before its statements are flattened into the caller.
             let lowered = crate::lower::lower(&module);
             let priv_names = own_private_decls(&lowered.stmts);
+            let child_renames = collect_module_import_renames(&lowered.stmts, ns_counter);
             in_progress.push(canon.clone());
-            if priv_names.is_empty() {
+            if priv_names.is_empty() && child_renames.is_empty() {
                 flatten_stmts(
                     &lowered.stmts,
                     &resolved_str,
                     out,
                     done,
-                    done_aliased,
+                    aliased_modules,
+                    emitted_bindings,
                     in_progress,
                     parsed_cache,
                     priv_counter,
+                    mod_counter,
+                    ns_counter,
+                    &child_renames,
                 )?;
             } else {
-                // p2_t4: mangle private top-level declarations in plain-imported
-                // modules so two modules defining e.g. private `fn helper()` never
-                // collide when flattened into one AOT program.
-                let prefix = format!("__priv_{}_", *priv_counter);
-                *priv_counter += 1;
+                // p2_t4 + BUG-002: mangle private top-level declarations and
+                // local import aliases in plain-imported modules so two modules
+                // never collide when flattened into one AOT program.
+                let prefix = if priv_names.is_empty() {
+                    String::new()
+                } else {
+                    let p = format!("__priv_{}_", *priv_counter);
+                    *priv_counter += 1;
+                    p
+                };
                 let mut scopes: Vec<HashSet<String>> = Vec::new();
                 for ms in &lowered.stmts {
                     if matches!(ms, Stmt::Import { .. }) {
@@ -254,20 +335,37 @@ fn flatten_stmts(
                             &resolved_str,
                             out,
                             done,
-                            done_aliased,
+                            aliased_modules,
+                            emitted_bindings,
                             in_progress,
                             parsed_cache,
                             priv_counter,
+                            mod_counter,
+                            ns_counter,
+                            &child_renames,
                         )?;
                     } else if let Stmt::Fn(p) = ms {
                         if p.is_extern {
-                            let rewritten = rewrite_extern_fn(p, &prefix, &priv_names);
+                            let rewritten =
+                                rewrite_extern_fn(p, &prefix, &priv_names, &child_renames);
                             out.push(Stmt::Fn(Box::new(rewritten)));
                         } else {
-                            out.push(rewrite_top_stmt(ms, &prefix, &priv_names, &mut scopes));
+                            out.push(rewrite_top_stmt(
+                                ms,
+                                &prefix,
+                                &priv_names,
+                                &child_renames,
+                                &mut scopes,
+                            ));
                         }
                     } else {
-                        out.push(rewrite_top_stmt(ms, &prefix, &priv_names, &mut scopes));
+                        out.push(rewrite_top_stmt(
+                            ms,
+                            &prefix,
+                            &priv_names,
+                            &child_renames,
+                            &mut scopes,
+                        ));
                     }
                 }
             }
@@ -378,22 +476,25 @@ fn own_top_decls(stmts: &[Stmt]) -> OwnTops {
 /// The `alias` binding: a frozen namespace map of the module's public exports
 /// (`module_namespace` is the shared constructor the tree/VM paths use too),
 /// bound as a private const so rebinding the alias is a const violation.
-fn build_namespace_const(alias: &str, own: &OwnTops, span: &Span) -> Stmt {
+fn build_namespace_const(
+    bound_name: &str,
+    display_alias: &str,
+    mod_prefix: &str,
+    own: &OwnTops,
+    span: &Span,
+) -> Stmt {
     let mut map_args: Vec<Expr> = Vec::with_capacity(own.public_exports.len() * 2 + 2);
-    // LB-25: record the alias name on the namespace map so missing-member
-    // diagnostics report `module '<alias>' has no public function '<name>'`.
+    // LB-25: record the user-facing alias name on the namespace map so
+    // missing-member diagnostics report `module '<alias>' has no public function '<name>'`.
     map_args.push(Expr::Str("__spid3r_ns__".to_string(), span.clone()));
-    map_args.push(Expr::Str(alias.to_string(), span.clone()));
+    map_args.push(Expr::Str(display_alias.to_string(), span.clone()));
     for exp in &own.public_exports {
         map_args.push(Expr::Str(exp.clone(), span.clone()));
-        map_args.push(Expr::Ident(
-            format!("__mod_{}_{}", alias, exp),
-            span.clone(),
-        ));
+        map_args.push(Expr::Ident(format!("{}{}", mod_prefix, exp), span.clone()));
     }
     Stmt::Const {
         vis: Vis::Private,
-        name: alias.to_string(),
+        name: bound_name.to_string(),
         ty: None,
         value: Expr::Call {
             callee: Box::new(Expr::Ident("module_namespace".to_string(), span.clone())),
@@ -406,24 +507,32 @@ fn build_namespace_const(alias: &str, own: &OwnTops, span: &Span) -> Stmt {
 }
 
 /// `import { a, b as c } from "m";`: bind each selected own export to its
-/// local name. Consts bind as consts (frozen), everything else as lets —
-/// mirroring what the plain-import path does with the same names.
+/// (module-scoped) local name. Consts bind as consts (frozen), everything else
+/// as lets — mirroring what the plain-import path does with the same names.
+#[allow(clippy::too_many_arguments)]
 fn append_selection_bindings(
     out: &mut Vec<Stmt>,
     prefix: &str,
     own: &OwnTops,
     selections: &[(String, String)],
+    current_renames: &HashMap<String, String>,
+    canon: &Path,
+    emitted_bindings: &mut HashSet<(PathBuf, String)>,
     span: &Span,
 ) {
     for (exp, loc) in selections {
         if !own.names.contains(exp) && !own.public_exports.iter().any(|n| n == exp) {
             continue;
         }
+        let bound_name = current_renames.get(loc).unwrap_or(loc);
+        if !emitted_bindings.insert((canon.to_path_buf(), bound_name.clone())) {
+            continue;
+        }
         let target = Expr::Ident(format!("{}{}", prefix, exp), span.clone());
         if own.consts.contains(exp) {
             out.push(Stmt::Const {
                 vis: Vis::Private,
-                name: loc.clone(),
+                name: bound_name.clone(),
                 ty: None,
                 value: target,
                 span: span.clone(),
@@ -431,7 +540,7 @@ fn append_selection_bindings(
         } else {
             out.push(Stmt::Let {
                 vis: Vis::Private,
-                name: loc.clone(),
+                name: bound_name.clone(),
                 ty: None,
                 value: Some(target),
                 span: span.clone(),
@@ -444,9 +553,12 @@ fn rewrite_type_expr(
     te: &crate::ast::TypeExpr,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
 ) -> crate::ast::TypeExpr {
     let name = if top_names.contains(&te.name) {
         format!("{}{}", prefix, te.name)
+    } else if let Some(renamed) = alias_renames.get(&te.name) {
+        renamed.clone()
     } else {
         te.name.clone()
     };
@@ -455,19 +567,24 @@ fn rewrite_type_expr(
         args: te
             .args
             .iter()
-            .map(|a| rewrite_type_expr(a, prefix, top_names))
+            .map(|a| rewrite_type_expr(a, prefix, top_names, alias_renames))
             .collect(),
         nullable: te.nullable,
         union: te
             .union
             .iter()
-            .map(|u| rewrite_type_expr(u, prefix, top_names))
+            .map(|u| rewrite_type_expr(u, prefix, top_names, alias_renames))
             .collect(),
         span: te.span.clone(),
     }
 }
 
-fn rewrite_extern_fn(p: &FnProto, prefix: &str, top_names: &HashSet<String>) -> FnProto {
+fn rewrite_extern_fn(
+    p: &FnProto,
+    prefix: &str,
+    top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
+) -> FnProto {
     let params = p
         .params
         .iter()
@@ -475,14 +592,14 @@ fn rewrite_extern_fn(p: &FnProto, prefix: &str, top_names: &HashSet<String>) -> 
             ty: param
                 .ty
                 .as_ref()
-                .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names))),
+                .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names, alias_renames))),
             ..param.clone()
         })
         .collect();
     let ret = p
         .ret
         .as_ref()
-        .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names)));
+        .map(|t| Box::new(rewrite_type_expr(t, prefix, top_names, alias_renames)));
     FnProto {
         params,
         ret,
@@ -543,11 +660,12 @@ fn rewrite_top_stmt(
     s: &Stmt,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
     scopes: &mut Vec<HashSet<String>>,
 ) -> Stmt {
     match s {
         Stmt::Fn(p) => {
-            let mut p2 = rewrite_fn_proto(p, prefix, top_names, scopes);
+            let mut p2 = rewrite_fn_proto(p, prefix, top_names, alias_renames, scopes);
             if let Some(name) = &p.name {
                 if top_names.contains(name) {
                     p2.name = Some(format!("{}{}", prefix, name));
@@ -571,7 +689,7 @@ fn rewrite_top_stmt(
             ty: ty.clone(),
             value: value
                 .as_ref()
-                .map(|v| rewrite_expr(v, prefix, top_names, scopes)),
+                .map(|v| rewrite_expr(v, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
         Stmt::Const {
@@ -588,7 +706,7 @@ fn rewrite_top_stmt(
                 name.clone()
             },
             ty: ty.clone(),
-            value: rewrite_expr(value, prefix, top_names, scopes),
+            value: rewrite_expr(value, prefix, top_names, alias_renames, scopes),
             span: span.clone(),
         },
         Stmt::Class(c) => {
@@ -599,16 +717,18 @@ fn rewrite_top_stmt(
             if let Some(parent) = &c.parent {
                 if top_names.contains(parent) {
                     c2.parent = Some(format!("{}{}", prefix, parent));
+                } else if let Some(renamed) = alias_renames.get(parent) {
+                    c2.parent = Some(renamed.clone());
                 }
             }
             c2.methods = c
                 .methods
                 .iter()
-                .map(|m| rewrite_fn_proto(m, prefix, top_names, scopes))
+                .map(|m| rewrite_fn_proto(m, prefix, top_names, alias_renames, scopes))
                 .collect();
             Stmt::Class(c2)
         }
-        other => rewrite_stmt_in_scope(other, prefix, top_names, scopes),
+        other => rewrite_stmt_in_scope(other, prefix, top_names, alias_renames, scopes),
     }
 }
 
@@ -616,6 +736,7 @@ fn rewrite_fn_proto(
     p: &FnProto,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
     scopes: &mut Vec<HashSet<String>>,
 ) -> FnProto {
     let mut param_scope = HashSet::new();
@@ -626,7 +747,7 @@ fn rewrite_fn_proto(
             let default = param
                 .default
                 .as_ref()
-                .map(|d| Box::new(rewrite_expr(d, prefix, top_names, scopes)));
+                .map(|d| Box::new(rewrite_expr(d, prefix, top_names, alias_renames, scopes)));
             param_scope.insert(param.name.clone());
             crate::ast::Param {
                 default,
@@ -635,7 +756,7 @@ fn rewrite_fn_proto(
         })
         .collect();
     scopes.push(param_scope);
-    let body = rewrite_block(&p.body, prefix, top_names, scopes);
+    let body = rewrite_block(&p.body, prefix, top_names, alias_renames, scopes);
     scopes.pop();
     FnProto {
         params,
@@ -648,12 +769,19 @@ fn rewrite_block(
     b: &Block,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
     scopes: &mut Vec<HashSet<String>>,
 ) -> Block {
     scopes.push(HashSet::new());
     let mut stmts = Vec::with_capacity(b.stmts.len());
     for s in &b.stmts {
-        stmts.push(rewrite_stmt_in_scope(s, prefix, top_names, scopes));
+        stmts.push(rewrite_stmt_in_scope(
+            s,
+            prefix,
+            top_names,
+            alias_renames,
+            scopes,
+        ));
     }
     scopes.pop();
     Block {
@@ -666,6 +794,7 @@ fn rewrite_stmt_in_scope(
     s: &Stmt,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
     scopes: &mut Vec<HashSet<String>>,
 ) -> Stmt {
     match s {
@@ -675,7 +804,13 @@ fn rewrite_stmt_in_scope(
                     cur.insert(name.clone());
                 }
             }
-            Stmt::Fn(Box::new(rewrite_fn_proto(p, prefix, top_names, scopes)))
+            Stmt::Fn(Box::new(rewrite_fn_proto(
+                p,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )))
         }
         Stmt::Let {
             vis,
@@ -686,7 +821,7 @@ fn rewrite_stmt_in_scope(
         } => {
             let value = value
                 .as_ref()
-                .map(|v| rewrite_expr(v, prefix, top_names, scopes));
+                .map(|v| rewrite_expr(v, prefix, top_names, alias_renames, scopes));
             if let Some(cur) = scopes.last_mut() {
                 cur.insert(name.clone());
             }
@@ -705,7 +840,7 @@ fn rewrite_stmt_in_scope(
             value,
             span,
         } => {
-            let value = rewrite_expr(value, prefix, top_names, scopes);
+            let value = rewrite_expr(value, prefix, top_names, alias_renames, scopes);
             if let Some(cur) = scopes.last_mut() {
                 cur.insert(name.clone());
             }
@@ -724,20 +859,26 @@ fn rewrite_stmt_in_scope(
             els,
             span,
         } => Stmt::If {
-            cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
-            then: Box::new(rewrite_block(then, prefix, top_names, scopes)),
+            cond: Box::new(rewrite_expr(cond, prefix, top_names, alias_renames, scopes)),
+            then: Box::new(rewrite_block(
+                then,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             elifs: elifs
                 .iter()
                 .map(|(c, b)| {
                     (
-                        rewrite_expr(c, prefix, top_names, scopes),
-                        rewrite_block(b, prefix, top_names, scopes),
+                        rewrite_expr(c, prefix, top_names, alias_renames, scopes),
+                        rewrite_block(b, prefix, top_names, alias_renames, scopes),
                     )
                 })
                 .collect(),
             els: els
                 .as_ref()
-                .map(|b| Box::new(rewrite_block(b, prefix, top_names, scopes))),
+                .map(|b| Box::new(rewrite_block(b, prefix, top_names, alias_renames, scopes))),
             span: span.clone(),
         },
         Stmt::While {
@@ -747,8 +888,14 @@ fn rewrite_stmt_in_scope(
             span,
         } => Stmt::While {
             label: label.clone(),
-            cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
-            body: Box::new(rewrite_block(body, prefix, top_names, scopes)),
+            cond: Box::new(rewrite_expr(cond, prefix, top_names, alias_renames, scopes)),
+            body: Box::new(rewrite_block(
+                body,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span: span.clone(),
         },
         Stmt::ForIn {
@@ -759,14 +906,14 @@ fn rewrite_stmt_in_scope(
             body,
             span,
         } => {
-            let iter = rewrite_expr(iter, prefix, top_names, scopes);
+            let iter = rewrite_expr(iter, prefix, top_names, alias_renames, scopes);
             let mut loop_scope = HashSet::new();
             loop_scope.insert(var.clone());
             if let Some(v2) = var2 {
                 loop_scope.insert(v2.clone());
             }
             scopes.push(loop_scope);
-            let body = rewrite_block(body, prefix, top_names, scopes);
+            let body = rewrite_block(body, prefix, top_names, alias_renames, scopes);
             scopes.pop();
             Stmt::ForIn {
                 label: label.clone(),
@@ -786,10 +933,16 @@ fn rewrite_stmt_in_scope(
             span,
         } => {
             scopes.push(HashSet::new());
-            let init = Box::new(rewrite_stmt_in_scope(init, prefix, top_names, scopes));
-            let cond = rewrite_expr(cond, prefix, top_names, scopes);
-            let post = rewrite_expr(post, prefix, top_names, scopes);
-            let body = rewrite_block(body, prefix, top_names, scopes);
+            let init = Box::new(rewrite_stmt_in_scope(
+                init,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            ));
+            let cond = rewrite_expr(cond, prefix, top_names, alias_renames, scopes);
+            let post = rewrite_expr(post, prefix, top_names, alias_renames, scopes);
+            let body = rewrite_block(body, prefix, top_names, alias_renames, scopes);
             scopes.pop();
             Stmt::ForC {
                 label: label.clone(),
@@ -803,13 +956,13 @@ fn rewrite_stmt_in_scope(
         Stmt::Return { value, span } => Stmt::Return {
             value: value
                 .as_ref()
-                .map(|v| rewrite_expr(v, prefix, top_names, scopes)),
+                .map(|v| rewrite_expr(v, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
-        Stmt::Block(b) => Stmt::Block(rewrite_block(b, prefix, top_names, scopes)),
-        Stmt::Expr(e) => Stmt::Expr(rewrite_expr(e, prefix, top_names, scopes)),
+        Stmt::Block(b) => Stmt::Block(rewrite_block(b, prefix, top_names, alias_renames, scopes)),
+        Stmt::Expr(e) => Stmt::Expr(rewrite_expr(e, prefix, top_names, alias_renames, scopes)),
         Stmt::Spawn { callable, span } => Stmt::Spawn {
-            callable: rewrite_expr(callable, prefix, top_names, scopes),
+            callable: rewrite_expr(callable, prefix, top_names, alias_renames, scopes),
             span: span.clone(),
         },
         Stmt::Try {
@@ -818,12 +971,12 @@ fn rewrite_stmt_in_scope(
             finally,
             span,
         } => {
-            let body = rewrite_block(body, prefix, top_names, scopes);
+            let body = rewrite_block(body, prefix, top_names, alias_renames, scopes);
             let catch = catch.as_ref().map(|c| {
                 let mut catch_scope = HashSet::new();
                 catch_scope.insert(c.name.clone());
                 scopes.push(catch_scope);
-                let cbody = rewrite_block(&c.body, prefix, top_names, scopes);
+                let cbody = rewrite_block(&c.body, prefix, top_names, alias_renames, scopes);
                 scopes.pop();
                 CatchClause {
                     name: c.name.clone(),
@@ -833,7 +986,7 @@ fn rewrite_stmt_in_scope(
             });
             let finally = finally
                 .as_ref()
-                .map(|f| rewrite_block(f, prefix, top_names, scopes));
+                .map(|f| rewrite_block(f, prefix, top_names, alias_renames, scopes));
             Stmt::Try {
                 body: Box::new(body),
                 catch: catch.map(Box::new),
@@ -842,7 +995,7 @@ fn rewrite_stmt_in_scope(
             }
         }
         Stmt::Throw { value, span } => Stmt::Throw {
-            value: rewrite_expr(value, prefix, top_names, scopes),
+            value: rewrite_expr(value, prefix, top_names, alias_renames, scopes),
             span: span.clone(),
         },
         other => other.clone(),
@@ -853,39 +1006,50 @@ fn rewrite_expr(
     e: &Expr,
     prefix: &str,
     top_names: &HashSet<String>,
+    alias_renames: &HashMap<String, String>,
     scopes: &mut Vec<HashSet<String>>,
 ) -> Expr {
     match e {
         Expr::Ident(name, sp) => {
-            if !is_shadowed(name, scopes) && top_names.contains(name) {
-                Expr::Ident(format!("{}{}", prefix, name), sp.clone())
-            } else {
-                e.clone()
+            if !is_shadowed(name, scopes) {
+                if top_names.contains(name) {
+                    return Expr::Ident(format!("{}{}", prefix, name), sp.clone());
+                }
+                if let Some(renamed) = alias_renames.get(name) {
+                    return Expr::Ident(renamed.clone(), sp.clone());
+                }
             }
+            e.clone()
         }
         Expr::List(items, sp) => Expr::List(
             items
                 .iter()
-                .map(|it| rewrite_expr(it, prefix, top_names, scopes))
+                .map(|it| rewrite_expr(it, prefix, top_names, alias_renames, scopes))
                 .collect(),
             sp.clone(),
         ),
-        Expr::Fn(p) => Expr::Fn(Box::new(rewrite_fn_proto(p, prefix, top_names, scopes))),
+        Expr::Fn(p) => Expr::Fn(Box::new(rewrite_fn_proto(
+            p,
+            prefix,
+            top_names,
+            alias_renames,
+            scopes,
+        ))),
         Expr::Unary { op, expr, span } => Expr::Unary {
             op: *op,
-            expr: Box::new(rewrite_expr(expr, prefix, top_names, scopes)),
+            expr: Box::new(rewrite_expr(expr, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
         Expr::Binary { op, l, r, span } => Expr::Binary {
             op: *op,
-            l: Box::new(rewrite_expr(l, prefix, top_names, scopes)),
-            r: Box::new(rewrite_expr(r, prefix, top_names, scopes)),
+            l: Box::new(rewrite_expr(l, prefix, top_names, alias_renames, scopes)),
+            r: Box::new(rewrite_expr(r, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
         Expr::Logical { op, l, r, span } => Expr::Logical {
             op: *op,
-            l: Box::new(rewrite_expr(l, prefix, top_names, scopes)),
-            r: Box::new(rewrite_expr(r, prefix, top_names, scopes)),
+            l: Box::new(rewrite_expr(l, prefix, top_names, alias_renames, scopes)),
+            r: Box::new(rewrite_expr(r, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
         Expr::Assign {
@@ -894,9 +1058,21 @@ fn rewrite_expr(
             value,
             span,
         } => Expr::Assign {
-            target: Box::new(rewrite_expr(target, prefix, top_names, scopes)),
+            target: Box::new(rewrite_expr(
+                target,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             op: *op,
-            value: Box::new(rewrite_expr(value, prefix, top_names, scopes)),
+            value: Box::new(rewrite_expr(
+                value,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span: span.clone(),
         },
         Expr::Call {
@@ -909,14 +1085,20 @@ fn rewrite_expr(
                 Expr::Ident(name, _) if crate::value::collections::is_constructor(name) => {
                     callee.clone()
                 }
-                other => Box::new(rewrite_expr(other, prefix, top_names, scopes)),
+                other => Box::new(rewrite_expr(
+                    other,
+                    prefix,
+                    top_names,
+                    alias_renames,
+                    scopes,
+                )),
             };
             Expr::Call {
                 callee,
                 type_args: type_args.clone(),
                 args: args
                     .iter()
-                    .map(|a| rewrite_expr(a, prefix, top_names, scopes))
+                    .map(|a| rewrite_expr(a, prefix, top_names, alias_renames, scopes))
                     .collect(),
                 span: span.clone(),
             }
@@ -927,11 +1109,17 @@ fn rewrite_expr(
             args,
             span,
         } => Expr::Method {
-            object: Box::new(rewrite_expr(object, prefix, top_names, scopes)),
+            object: Box::new(rewrite_expr(
+                object,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             name: name.clone(),
             args: args
                 .iter()
-                .map(|a| rewrite_expr(a, prefix, top_names, scopes))
+                .map(|a| rewrite_expr(a, prefix, top_names, alias_renames, scopes))
                 .collect(),
             span: span.clone(),
         },
@@ -940,12 +1128,30 @@ fn rewrite_expr(
             index,
             span,
         } => Expr::Index {
-            object: Box::new(rewrite_expr(object, prefix, top_names, scopes)),
-            index: Box::new(rewrite_expr(index, prefix, top_names, scopes)),
+            object: Box::new(rewrite_expr(
+                object,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
+            index: Box::new(rewrite_expr(
+                index,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span: span.clone(),
         },
         Expr::Field { object, name, span } => Expr::Field {
-            object: Box::new(rewrite_expr(object, prefix, top_names, scopes)),
+            object: Box::new(rewrite_expr(
+                object,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             name: name.clone(),
             span: span.clone(),
         },
@@ -955,8 +1161,14 @@ fn rewrite_expr(
             args,
             span,
         } => {
-            let class = if !is_shadowed(class, scopes) && top_names.contains(class) {
-                format!("{}{}", prefix, class)
+            let class = if !is_shadowed(class, scopes) {
+                if top_names.contains(class) {
+                    format!("{}{}", prefix, class)
+                } else if let Some(renamed) = alias_renames.get(class) {
+                    renamed.clone()
+                } else {
+                    class.clone()
+                }
             } else {
                 class.clone()
             };
@@ -965,17 +1177,29 @@ fn rewrite_expr(
                 type_args: type_args.clone(),
                 args: args
                     .iter()
-                    .map(|a| rewrite_expr(a, prefix, top_names, scopes))
+                    .map(|a| rewrite_expr(a, prefix, top_names, alias_renames, scopes))
                     .collect(),
                 span: span.clone(),
             }
         }
         Expr::Await(inner, sp) => Expr::Await(
-            Box::new(rewrite_expr(inner, prefix, top_names, scopes)),
+            Box::new(rewrite_expr(
+                inner,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             sp.clone(),
         ),
         Expr::Spawn { callable, span } => Expr::Spawn {
-            callable: Box::new(rewrite_expr(callable, prefix, top_names, scopes)),
+            callable: Box::new(rewrite_expr(
+                callable,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span: span.clone(),
         },
         Expr::SuperCall {
@@ -986,6 +1210,8 @@ fn rewrite_expr(
         } => {
             let parent = if top_names.contains(parent) {
                 format!("{}{}", prefix, parent)
+            } else if let Some(renamed) = alias_renames.get(parent) {
+                renamed.clone()
             } else {
                 parent.clone()
             };
@@ -994,28 +1220,46 @@ fn rewrite_expr(
                 method: method.clone(),
                 args: args
                     .iter()
-                    .map(|a| rewrite_expr(a, prefix, top_names, scopes))
+                    .map(|a| rewrite_expr(a, prefix, top_names, alias_renames, scopes))
                     .collect(),
                 span: span.clone(),
             }
         }
         Expr::OptField { object, name, span } => Expr::OptField {
-            object: Box::new(rewrite_expr(object, prefix, top_names, scopes)),
+            object: Box::new(rewrite_expr(
+                object,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             name: name.clone(),
             span: span.clone(),
         },
         Expr::Coalesce { l, r, span } => Expr::Coalesce {
-            l: Box::new(rewrite_expr(l, prefix, top_names, scopes)),
-            r: Box::new(rewrite_expr(r, prefix, top_names, scopes)),
+            l: Box::new(rewrite_expr(l, prefix, top_names, alias_renames, scopes)),
+            r: Box::new(rewrite_expr(r, prefix, top_names, alias_renames, scopes)),
             span: span.clone(),
         },
         Expr::Propagate(inner, span) => Expr::Propagate(
-            Box::new(rewrite_expr(inner, prefix, top_names, scopes)),
+            Box::new(rewrite_expr(
+                inner,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span.clone(),
         ),
         Expr::NamedArg { name, value, span } => Expr::NamedArg {
             name: name.clone(),
-            value: Box::new(rewrite_expr(value, prefix, top_names, scopes)),
+            value: Box::new(rewrite_expr(
+                value,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             span: span.clone(),
         },
         Expr::If {
@@ -1024,11 +1268,17 @@ fn rewrite_expr(
             els,
             span,
         } => Expr::If {
-            cond: Box::new(rewrite_expr(cond, prefix, top_names, scopes)),
-            then: Box::new(rewrite_block(then, prefix, top_names, scopes)),
+            cond: Box::new(rewrite_expr(cond, prefix, top_names, alias_renames, scopes)),
+            then: Box::new(rewrite_block(
+                then,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             els: els
                 .as_ref()
-                .map(|b| Box::new(rewrite_block(b, prefix, top_names, scopes))),
+                .map(|b| Box::new(rewrite_block(b, prefix, top_names, alias_renames, scopes))),
             span: span.clone(),
         },
         Expr::Match {
@@ -1036,7 +1286,13 @@ fn rewrite_expr(
             arms,
             span,
         } => Expr::Match {
-            scrutinee: Box::new(rewrite_expr(scrutinee, prefix, top_names, scopes)),
+            scrutinee: Box::new(rewrite_expr(
+                scrutinee,
+                prefix,
+                top_names,
+                alias_renames,
+                scopes,
+            )),
             arms: arms
                 .iter()
                 .map(|arm| {
@@ -1046,8 +1302,8 @@ fn rewrite_expr(
                     let guard = arm
                         .guard
                         .as_ref()
-                        .map(|g| rewrite_expr(g, prefix, top_names, scopes));
-                    let body = rewrite_block(&arm.body, prefix, top_names, scopes);
+                        .map(|g| rewrite_expr(g, prefix, top_names, alias_renames, scopes));
+                    let body = rewrite_block(&arm.body, prefix, top_names, alias_renames, scopes);
                     scopes.pop();
                     MatchArm {
                         pattern: arm.pattern.clone(),

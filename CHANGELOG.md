@@ -28,6 +28,11 @@ All notable user-visible and security-relevant changes to the Spid3r language to
   - Raised the P-5 Windows installer size ceiling (`tools/release/release_selfhost.sh`) from `60 MB` to `64 MB` for the v1.7.5 stdlib natives.
   - Fixed VM `--coverage` (`BUG-001`) to merge line coverage across `spawn`ed tasks, event-loop callbacks, and dynamically imported modules (`src/vm/coverage.rs`, `src/vm/mod.rs`).
   - Enabled bit-reproducible AOT builds (`OBS-001`) with `-Brepro` (Windows MSVC/`lld-link`) and `-Wl,--build-id=sha1` (Linux) in both Stage 0 (`src/native/link.rs`) and Stage 1 (`selfhost/link.matrix`) linkers.
+  - Fixed `db.db_connect()` (`BUG-005`) in `stdlib/db.matrix` (and regenerated `stdlib/precompiled_stdlib.bin`) to unwrap and propagate `Result` errors from `db_open` / `pg_connect` / `mysql_connect` instead of wrapping `err(...)` inside `ok(DbConn)`.
+  - Fixed `json_parse()` (`BUG-004`) in `src/stdlib/mod.rs` to validate the opening `"` byte before advancing `self.pos`, preventing uncatchable UTF-8 char-boundary panics on malformed multi-byte object keys.
+  - Fixed AOT per-module alias scoping (`BUG-002`) in both Stage 0 (`src/native/modules.rs`) and Stage 1 (`selfhost/flatten.matrix`) so different files importing different modules under the same alias never collide and a module imported under multiple aliases shares one instance.
+  - Fixed task-owned `mutex`/`rwlock` guard lifetime (`OBS-003`) across `tree`, `vm`, and `native` AOT so explicit `lock()`/`read_lock()`/`write_lock()` remain held across block exits and helper function returns until explicit `unlock` or task exit/abort.
+  - Fixed AOT upvalue cell & closure environment leaks (`BUG-003` / `OBS-004`) by switching `UpvalueSlot` to `Arc<UpvalueSlot>`, adding `spid3r_cell_release` (`157` C-ABI exports) and `CompiledFn::env_drop` across Stage 0 (`src/value/mod.rs`, `src/native/rt.rs`, `src/native/ir.rs`) and Stage 1 (`selfhost/codegen.matrix`).
 
 ## v1.7.4 (2026-12-25)
 

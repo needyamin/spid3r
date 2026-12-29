@@ -271,8 +271,14 @@ public fn db_connect(dsn, opts = null) {
 
     if driver == "sqlite" {
         try {
-            let db = db_open(p["path"]);
-            return ok(new DbConn("sqlite", db));
+            let h = db_open(p["path"]);
+            if type_of(h) == "result" {
+                if h.is_err() {
+                    return err(string(h.unwrap_err()));
+                }
+                h = h.unwrap();
+            }
+            return ok(new DbConn("sqlite", h));
         } catch (e) {
             return err("db_connect(sqlite): " + string(e));
         }
@@ -301,6 +307,12 @@ public fn db_connect(dsn, opts = null) {
         }
         try {
             let h = pg_connect(addr, p["user"], p["password"], p["database"], pg_opts);
+            if type_of(h) == "result" {
+                if h.is_err() {
+                    return err(string(h.unwrap_err()));
+                }
+                h = h.unwrap();
+            }
             return ok(new DbConn("postgres", h));
         } catch (e) {
             return err("db_connect(postgres): " + string(e));
@@ -344,6 +356,12 @@ public fn db_connect(dsn, opts = null) {
         }
         try {
             let h = mysql_connect(addr, p["user"], p["password"], p["database"], my_opts);
+            if type_of(h) == "result" {
+                if h.is_err() {
+                    return err(string(h.unwrap_err()));
+                }
+                h = h.unwrap();
+            }
             return ok(new DbConn("mysql", h));
         } catch (e) {
             return err("db_connect(mysql): " + string(e));

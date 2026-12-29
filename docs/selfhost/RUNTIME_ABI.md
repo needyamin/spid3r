@@ -219,16 +219,17 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_forin_next` | `(iter: *mut c_void) -> *mut Value` | Advance iterator (`NULL` when exhausted) |
 | `spid3r_forin_end` | `(iter: *mut c_void)` | Free iterator state |
 
-### 4.8 Upvalue Cells & Closure Environments (6)
+### 4.8 Upvalue Cells & Closure Environments (7)
 
 | Symbol | Signature | Purpose |
 |---|---|---|
-| `spid3r_cell_new` | `(initial: *mut Value) -> *mut UpvalueSlot` | Allocate heap `UpvalueSlot` cell |
+| `spid3r_cell_new` | `(initial: *mut Value) -> *mut UpvalueSlot` | Allocate refcounted `Arc<UpvalueSlot>` cell (strong count 1) |
+| `spid3r_cell_release` | `(cell: *mut UpvalueSlot)` | Release one `Arc<UpvalueSlot>` reference (drops on 0) |
 | `spid3r_cell_get` | `(cell: *mut UpvalueSlot) -> *mut Value` | Read cell value |
 | `spid3r_cell_set` | `(cell: *mut UpvalueSlot, v: *mut Value)` | Mutate cell value |
 | `spid3r_env_alloc` | `(count: usize) -> *mut c_void` | Allocate closure environment slot array |
 | `spid3r_env_slot` | `(env: *mut c_void, index: usize) -> *mut UpvalueSlot` | Fetch slot `env[index]` |
-| `spid3r_env_set_slot` | `(env: *mut c_void, index: usize, cell: *mut UpvalueSlot)` | Bind captured cell into `env[index]` |
+| `spid3r_env_set_slot` | `(env: *mut c_void, index: usize, cell: *mut UpvalueSlot)` | Bind captured cell into `env[index]` (retains an `Arc` ref) |
 
 ### 4.9 OOP Class Registration (7)
 
@@ -288,6 +289,7 @@ Generated LLVM IR modules (`src/native/ir.rs` and `selfhost/codegen.matrix`) cal
 | `spid3r_iobuf_write_u32_le` | `(obj: *const ValueV2, off: i64, val: i64) -> i8` | Unboxed LE `u32` write into `IoBuf`, `ArenaSlice`, or `Bytes` (`1` on throw) |
 
 *Note (2026-12-26):* Current `spid3r_lang` exports **156** C-ABI symbols (**143** runtime trampolines + **13** `spid3r_reg_*` registrars) and **344** stdlib natives.
+*Note (2026-12-29):* Added `spid3r_cell_release` (`BUG-003` / `OBS-004`): current `spid3r_lang` exports **157** C-ABI symbols (**144** runtime trampolines + **13** `spid3r_reg_*` registrars) and **344** stdlib natives.
 
 ---
 

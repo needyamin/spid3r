@@ -714,6 +714,55 @@ impl Interp {
     }
 
     #[inline]
+    fn untrack_mutex_guard(&self, m: &std::sync::Arc<crate::sched::MutexData>) {
+        let mut guards = self.guards.lock().unwrap();
+        let mut i = guards.len();
+        while i > 0 {
+            i -= 1;
+            if guards[i]
+                .mutex()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, m))
+            {
+                guards[i].disarm();
+                guards.swap_remove(i);
+            }
+        }
+        self.guards_len.store(guards.len(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn untrack_rw_read_guard(&self, rw: &std::sync::Arc<crate::sched::RwLockData>) {
+        let mut guards = self.guards.lock().unwrap();
+        for i in (0..guards.len()).rev() {
+            if guards[i]
+                .rw_read()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, rw))
+            {
+                guards[i].disarm();
+                guards.swap_remove(i);
+                break;
+            }
+        }
+        self.guards_len.store(guards.len(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn untrack_rw_write_guard(&self, rw: &std::sync::Arc<crate::sched::RwLockData>) {
+        let mut guards = self.guards.lock().unwrap();
+        for i in (0..guards.len()).rev() {
+            if guards[i]
+                .rw_write()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(held, rw))
+            {
+                guards[i].disarm();
+                guards.swap_remove(i);
+                break;
+            }
+        }
+        self.guards_len.store(guards.len(), Ordering::Relaxed);
+    }
+
+    #[inline]
     fn block_needs_env(stmts: &[Stmt]) -> bool {
         stmts.iter().any(|s| {
             matches!(
@@ -920,15 +969,12 @@ impl Interp {
                     Err(f) => return f,
                 };
                 if crate::value::truthy(&c) {
-                    let mark = self.guard_mark();
-                    let r = if Self::block_needs_env(&then.stmts) {
+                    return if Self::block_needs_env(&then.stmts) {
                         let benv = environment::child(env);
                         self.exec_block(&then.stmts, &benv)
                     } else {
                         self.exec_block(&then.stmts, env)
                     };
-                    self.release_guards(mark);
-                    return r;
                 }
                 for (ec, eb) in elifs {
                     let c = match self.eval(ec, env) {
@@ -936,27 +982,21 @@ impl Interp {
                         Err(f) => return f,
                     };
                     if crate::value::truthy(&c) {
-                        let mark = self.guard_mark();
-                        let r = if Self::block_needs_env(&eb.stmts) {
+                        return if Self::block_needs_env(&eb.stmts) {
                             let benv = environment::child(env);
                             self.exec_block(&eb.stmts, &benv)
                         } else {
                             self.exec_block(&eb.stmts, env)
                         };
-                        self.release_guards(mark);
-                        return r;
                     }
                 }
                 if let Some(eb) = els {
-                    let mark = self.guard_mark();
-                    let r = if Self::block_needs_env(&eb.stmts) {
+                    return if Self::block_needs_env(&eb.stmts) {
                         let benv = environment::child(env);
                         self.exec_block(&eb.stmts, &benv)
                     } else {
                         self.exec_block(&eb.stmts, env)
                     };
-                    self.release_guards(mark);
-                    return r;
                 }
                 Flow::Value(Value::Null)
             }
@@ -982,7 +1022,6 @@ impl Interp {
                     if !crate::value::truthy(&c) {
                         return Flow::Value(Value::Null);
                     }
-                    let mark = self.guard_mark();
                     let res = if needs_env {
                         let benv = environment::child(env);
                         self.exec_block(&body.stmts, &benv)
@@ -990,20 +1029,9 @@ impl Interp {
                         self.exec_block(&body.stmts, env)
                     };
                     match res {
-                        Flow::Value(_) => {
-                            self.release_guards(mark);
-                        }
-                        Flow::Break => {
-                            self.release_guards(mark);
-                            return Flow::Value(Value::Null);
-                        }
-                        Flow::Continue => {
-                            self.release_guards(mark);
-                        }
-                        other => {
-                            self.release_guards(mark);
-                            return other;
-                        }
+                        Flow::Value(_) | Flow::Continue => {}
+                        Flow::Break => return Flow::Value(Value::Null),
+                        other => return other,
                     }
                 }
             }
@@ -1034,18 +1062,13 @@ impl Interp {
                         };
                         let ienv = environment::child(env);
                         environment::define(&ienv, var, item);
-                        let mark = self.guard_mark();
                         match self.exec_block(&body.stmts, &ienv) {
-                            Flow::Value(_) | Flow::Continue => {
-                                self.release_guards(mark);
-                            }
+                            Flow::Value(_) | Flow::Continue => {}
                             Flow::Break => {
-                                self.release_guards(mark);
                                 let _ = collections::gen_close(&iter_val);
                                 return Flow::Value(Value::Null);
                             }
                             other => {
-                                self.release_guards(mark);
                                 let _ = collections::gen_close(&iter_val);
                                 return other;
                             }
@@ -1089,19 +1112,10 @@ impl Interp {
                             };
                             let ienv = environment::child(env);
                             environment::define(&ienv, var, item);
-                            let mark = self.guard_mark();
                             match self.exec_block(&body.stmts, &ienv) {
-                                Flow::Value(_) | Flow::Continue => {
-                                    self.release_guards(mark);
-                                }
-                                Flow::Break => {
-                                    self.release_guards(mark);
-                                    return Flow::Value(Value::Null);
-                                }
-                                other => {
-                                    self.release_guards(mark);
-                                    return other;
-                                }
+                                Flow::Value(_) | Flow::Continue => {}
+                                Flow::Break => return Flow::Value(Value::Null),
+                                other => return other,
                             }
                         }
                     }
@@ -1121,22 +1135,10 @@ impl Interp {
                     }
                     let ienv = environment::child(env);
                     environment::define(&ienv, var, item);
-                    let mark = self.guard_mark();
                     match self.exec_block(&body.stmts, &ienv) {
-                        Flow::Value(_) => {
-                            self.release_guards(mark);
-                        }
-                        Flow::Break => {
-                            self.release_guards(mark);
-                            return Flow::Value(Value::Null);
-                        }
-                        Flow::Continue => {
-                            self.release_guards(mark);
-                        }
-                        other => {
-                            self.release_guards(mark);
-                            return other;
-                        }
+                        Flow::Value(_) | Flow::Continue => {}
+                        Flow::Break => return Flow::Value(Value::Null),
+                        other => return other,
                     }
                 }
                 Flow::Value(Value::Null)
@@ -1171,14 +1173,12 @@ impl Interp {
                     if let Some(flow) = self.check_limits(cond.span()) {
                         return flow;
                     }
-                    let mark = self.guard_mark();
                     let body_flow = if needs_env {
                         let benv = environment::child(&lenv);
                         self.exec_block(&body.stmts, &benv)
                     } else {
                         self.exec_block(&body.stmts, &lenv)
                     };
-                    self.release_guards(mark);
                     match body_flow {
                         Flow::Value(_) => {}
                         Flow::Break => return Flow::Value(Value::Null),
@@ -1204,15 +1204,12 @@ impl Interp {
             Stmt::Break { .. } => Flow::Break,
             Stmt::Continue { .. } => Flow::Continue,
             Stmt::Block(b) => {
-                let mark = self.guard_mark();
-                let r = if Self::block_needs_env(&b.stmts) {
+                if Self::block_needs_env(&b.stmts) {
                     let benv = environment::child(env);
                     self.exec_block(&b.stmts, &benv)
                 } else {
                     self.exec_block(&b.stmts, env)
-                };
-                self.release_guards(mark);
-                r
+                }
             }
             Stmt::Expr(e) => match self.eval(e, env) {
                 Ok(v) => Flow::Value(v),
@@ -1300,9 +1297,7 @@ impl Interp {
                 ..
             } => {
                 let benv = environment::child(env);
-                let mark = self.guard_mark();
                 let body_flow = self.exec_block(&body.stmts, &benv);
-                self.release_guards(mark);
                 let mut result = match body_flow {
                     Flow::Error(d) => match catch {
                         Some(cc) => {
@@ -1312,10 +1307,7 @@ impl Interp {
                                 None => Value::Str(d.message.into()),
                             };
                             environment::define(&cenv, &cc.name, bound);
-                            let cmark = self.guard_mark();
-                            let r = self.exec_block(&cc.body.stmts, &cenv);
-                            self.release_guards(cmark);
-                            r
+                            self.exec_block(&cc.body.stmts, &cenv)
                         }
                         None => Flow::Error(d),
                     },
@@ -1323,9 +1315,7 @@ impl Interp {
                 };
                 if let Some(fb) = finally {
                     let fenv = environment::child(env);
-                    let fmark = self.guard_mark();
                     let fr = self.exec_block(&fb.stmts, &fenv);
-                    self.release_guards(fmark);
                     if !matches!(fr, Flow::Value(_)) {
                         result = fr;
                     }
@@ -1566,18 +1556,11 @@ impl Interp {
                             return Err(self.rt(span, "unlock takes no arguments"));
                         }
                         m.unlock();
-                        // The mutex was released explicitly: disarm this
-                        // scope's token so the block-exit release does not
-                        // unlock it a second time (which could free a lock
-                        // another task now legitimately holds).
-                        let mut guards = self.guards.lock().unwrap();
-                        for g in guards.iter_mut() {
-                            if let Some(held) = g.mutex() {
-                                if std::sync::Arc::ptr_eq(held, m) {
-                                    g.disarm();
-                                }
-                            }
-                        }
+                        // The mutex was released explicitly: remove this
+                        // task's token so task-exit cleanup does not unlock
+                        // it a second time (which could free a lock another
+                        // task now legitimately holds).
+                        self.untrack_mutex_guard(m);
                         return Ok(Value::Null);
                     }
                 }
@@ -1610,15 +1593,7 @@ impl Interp {
                                 return Err(self.rt(span, "read_unlock takes no arguments"));
                             }
                             rw.read_unlock().map_err(|e| self.native_err(span, e))?;
-                            let mut guards = self.guards.lock().unwrap();
-                            for g in guards.iter_mut().rev() {
-                                if let Some(held) = g.rw_read() {
-                                    if std::sync::Arc::ptr_eq(held, rw) {
-                                        g.disarm();
-                                        break;
-                                    }
-                                }
-                            }
+                            self.untrack_rw_read_guard(rw);
                             return Ok(Value::Null);
                         }
                         "write_lock" => {
@@ -1649,15 +1624,7 @@ impl Interp {
                                 return Err(self.rt(span, "write_unlock takes no arguments"));
                             }
                             rw.write_unlock().map_err(|e| self.native_err(span, e))?;
-                            let mut guards = self.guards.lock().unwrap();
-                            for g in guards.iter_mut().rev() {
-                                if let Some(held) = g.rw_write() {
-                                    if std::sync::Arc::ptr_eq(held, rw) {
-                                        g.disarm();
-                                        break;
-                                    }
-                                }
-                            }
+                            self.untrack_rw_write_guard(rw);
                             return Ok(Value::Null);
                         }
                         _ => {}
@@ -2493,9 +2460,7 @@ impl Interp {
             }
         }
         let fenv = environment::child_with_vars(&fd.env, vars);
-        let mark = self.guard_mark();
         let flow = self.exec_block(&fd.proto.body.stmts, &fenv);
-        self.release_guards(mark);
         match flow {
             Flow::Value(v) => Ok(v),
             Flow::Return(v) => Ok(v),
@@ -2603,9 +2568,7 @@ impl Interp {
                 }
             }
             let fenv = environment::child_with_vars(&ctor.env, vars);
-            let mark = self.guard_mark();
             let flow = self.exec_block(&ctor.proto.body.stmts, &fenv);
-            self.release_guards(mark);
             self.call_stack.lock().unwrap().pop();
             self.depth.fetch_sub(1, Ordering::Relaxed);
             match flow {
@@ -2761,9 +2724,7 @@ impl Interp {
             }
         }
         let fenv = environment::child_with_vars(&ctor.env, vars);
-        let mark = self.guard_mark();
         let flow = self.exec_block(&ctor.proto.body.stmts, &fenv);
-        self.release_guards(mark);
         self.call_stack.lock().unwrap().pop();
         self.depth.fetch_sub(1, Ordering::Relaxed);
         match flow {
@@ -2851,9 +2812,7 @@ impl Interp {
             }
         }
         let fenv = environment::child_with_vars(&fd.env, vars);
-        let mark = self.guard_mark();
         let flow = self.exec_block(&fd.proto.body.stmts, &fenv);
-        self.release_guards(mark);
         self.call_stack.lock().unwrap().pop();
         self.depth.fetch_sub(1, Ordering::Relaxed);
         match flow {

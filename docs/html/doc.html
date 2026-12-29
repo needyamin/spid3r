@@ -3009,7 +3009,10 @@
             <code>with_read</code>/<code>with_write</code>, <code>get</code>/<code>set</code>), <code>ref(v)</code>, and
             lock-free <code>atomic_int(init)</code> (<code>load</code>, <code>store</code>, <code>fetch_add</code>,
             <code>fetch_sub</code>, <code>fetch_or</code>, <code>fetch_and</code>, <code>exchange</code>,
-            <code>cas</code>). Static
+            <code>cas</code>). Explicit <code>lock</code>/<code>read_lock</code>/<code>write_lock</code> guards are
+            task-owned: they stay held across blocks and helper function returns until explicitly unlocked or until the
+            holding task exits or aborts. Use <code>with</code>/<code>query</code>/<code>with_read</code>/<code>with_write</code>
+            or <code>try</code>/<code>finally</code> for exception-safe lexical scoping. Static
             analyzer flags unsynchronized captured mutations (<code>shared-mutable-capture</code> / <code>E1399</code>)
             and unhoisted loop invariants (<code>unhoisted-loop-work</code> / <code>E1402</code>).</li>
         </ul>

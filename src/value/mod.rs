@@ -1785,15 +1785,32 @@ pub struct CompiledFn {
     pub min_arity: usize,
     pub code: unsafe extern "C" fn(*mut ValueV2, *mut c_void, usize, *const *const ValueV2),
     pub env: *mut c_void,
+    /// Destructor for `env` installed by the native runtime (`BUG-003`), kept
+    /// as a function pointer so `CompiledFn` compiles cleanly without the
+    /// `native` feature (e.g. `wasm32` / `--no-default-features`).
+    pub env_drop: Option<unsafe fn(*mut c_void)>,
+}
+
+impl Drop for CompiledFn {
+    fn drop(&mut self) {
+        if !self.env.is_null() {
+            if let Some(drop_fn) = self.env_drop {
+                // SAFETY: `env` was created by the native runtime alongside
+                // `drop_fn`, and `CompiledFn` is held inside `Arc<CompiledFn>`
+                // so `Drop` runs exactly once when the last clone drops.
+                unsafe { drop_fn(self.env) };
+            }
+        }
+    }
 }
 
 // SAFETY: `code` points at static machine code and is immutable. `env` is a
-// heap block of `*mut UpvalueSlot`, and every slot is an
-// `AtomicPtr<Value>` accessed with `SeqCst` loads and stores
-// (`rt::spid3r_cell_get` / `spid3r_cell_set`), so a torn `Value` cannot be
-// observed and the block is never mutated after allocation — only the cells it
-// points at, atomically. The block itself is leaked for the life of the
-// process, so there is no double-free when a closure crosses a thread.
+// heap block of refcounted `*mut UpvalueSlot` (`Arc<UpvalueSlot>`), and each
+// slot synchronizes its inner `Value` with a `Mutex<Value>` (`rt::spid3r_cell_get`
+// / `spid3r_cell_set`), so a torn `Value` cannot be observed and the block
+// itself is never mutated after initialization. `CompiledFn` is always shared
+// via `Arc<CompiledFn>`, so `drop_closure_env` releases each cell's `Arc` ref
+// and frees the block exactly once when the last reference drops (`BUG-003`).
 //
 // What this does NOT give you is atomicity of a *read-modify-write*:
 // `total = total + 1` on a captured variable is a load followed by a store, so

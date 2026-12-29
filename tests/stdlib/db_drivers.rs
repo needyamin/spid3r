@@ -171,3 +171,57 @@ fn mysql_client_authenticates_and_parses_results() {
     };
     both(&MYSQL.replace("PORT", &servers.mysql.to_string()));
 }
+
+#[test]
+fn bug005_db_connect_propagates_pg_error_result() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock pg");
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        // Serve two connections (tree + vm).
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).is_err() {
+                continue;
+            }
+            let msg_len = u32::from_be_bytes(len_buf) as usize;
+            if msg_len > 4 {
+                let mut rest = vec![0u8; msg_len - 4];
+                let _ = stream.read_exact(&mut rest);
+            }
+            // Postgres v3 ErrorResponse ('E'): S=FATAL, C=3D000, M=database "no_such_db" does not exist
+            let mut body = Vec::new();
+            body.extend_from_slice(b"SFATAL\0");
+            body.extend_from_slice(b"C3D000\0");
+            body.extend_from_slice(b"Mdatabase \"no_such_db\" does not exist\0");
+            body.push(0);
+            let mut pkt = Vec::with_capacity(5 + body.len());
+            pkt.push(b'E');
+            pkt.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            pkt.extend_from_slice(&body);
+            let _ = stream.write_all(&pkt);
+            let _ = stream.flush();
+        }
+    });
+
+    let src = format!(
+        r#"
+import "db" as db;
+fn main() -> int {{
+    let r = db.db_connect("postgres://ysbase@127.0.0.1:{port}/no_such_db?sslmode=disable");
+    assert_eq(r.is_err(), true);
+    let msg = string(r.unwrap_err());
+    assert_eq(msg.contains("3D000"), true);
+    assert_eq(msg.contains("no_such_db"), true);
+    return 0;
+}}
+"#
+    );
+    both(&src);
+    let _ = srv.join();
+}

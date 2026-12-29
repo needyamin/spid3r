@@ -2269,6 +2269,8 @@ pub struct Ir<'ctx> {
     loop_readonly_containers: HashSet<String>,
     /// Phase 1: frame-owned non-escaping `RawUList<i64|f64>` slots freed on function return/unwind.
     ulist_cleanup_slots: Vec<(PointerValue<'ctx>, UnboxedElem)>,
+    /// Frame-owned `Arc<UpvalueSlot>` cell slots released on function return/unwind (`BUG-003`).
+    cell_cleanup_slots: Vec<PointerValue<'ctx>>,
 }
 
 type MonoFnSig<'ctx> = (FunctionValue<'ctx>, Option<String>, Vec<Option<String>>);
@@ -2386,6 +2388,7 @@ impl<'ctx> Ir<'ctx> {
             loop_reuse_holders: HashMap::new(),
             loop_readonly_containers: HashSet::new(),
             ulist_cleanup_slots: Vec::new(),
+            cell_cleanup_slots: Vec::new(),
             freestanding: false,
             used_stdlib_groups: BTreeSet::new(),
             is_entry: false,
@@ -2554,6 +2557,68 @@ impl<'ctx> Ir<'ctx> {
                 .into_pointer_value();
             let f = self.tramp(fn_name, &[self.ptr_ty().into()], None);
             self.builder.build_call(f, &[ptr.into()], "").unwrap();
+        }
+        if let Some(prev) = cur {
+            self.builder.position_at_end(prev);
+        }
+    }
+
+    /// Allocate an entry-block `*mut UpvalueSlot` cell slot initialized to `null`
+    /// and registered for release on function return/unwind (`BUG-003`).
+    fn alloc_cell_slot(&mut self, name: &str) -> PointerValue<'ctx> {
+        let slot = self.alloca_entry(name);
+        let cur = self.cur_block();
+        let entry = self
+            .current_fn()
+            .get_first_basic_block()
+            .expect("every function starts with an entry block");
+        let after_alloca = slot.as_instruction().and_then(|i| i.get_next_instruction());
+        match after_alloca {
+            Some(next) => self.builder.position_before(&next),
+            None => self.builder.position_at_end(entry),
+        }
+        let null_p = self.null_ptr();
+        self.builder.build_store(slot, null_p).unwrap();
+        if let Some(prev) = cur {
+            self.builder.position_at_end(prev);
+        }
+        self.cell_cleanup_slots.push(slot);
+        slot
+    }
+
+    /// Store a newly allocated `spid3r_cell_new` pointer into `slot`, releasing
+    /// any previous cell held by that slot (e.g., on prior loop iterations).
+    fn store_cell_slot(&mut self, slot: PointerValue<'ctx>, cell: PointerValue<'ctx>) {
+        let old = self
+            .builder
+            .build_load(self.ptr_ty(), slot, "cell.old")
+            .unwrap()
+            .into_pointer_value();
+        self.call_void1p("spid3r_cell_release", old);
+        self.builder.build_store(slot, cell).unwrap();
+    }
+
+    /// Emit `spid3r_cell_release` cleanup for every `VarLoc::Cell` slot in the
+    /// current function at the start of `bb` (`ret_bb` / `propagate_bb`).
+    fn emit_cell_cleanup_in_block(&mut self, bb: BasicBlock<'ctx>) {
+        if self.cell_cleanup_slots.is_empty() {
+            return;
+        }
+        let slots = self.cell_cleanup_slots.clone();
+        let cur = self.builder.get_insert_block();
+        match bb.get_first_instruction() {
+            Some(first) => self.builder.position_before(&first),
+            None => self.builder.position_at_end(bb),
+        }
+        let null_p = self.null_ptr();
+        for slot in slots {
+            let ptr = self
+                .builder
+                .build_load(self.ptr_ty(), slot, "cell.rel.p")
+                .unwrap()
+                .into_pointer_value();
+            self.call_void1p("spid3r_cell_release", ptr);
+            self.builder.build_store(slot, null_p).unwrap();
         }
         if let Some(prev) = cur {
             self.builder.position_at_end(prev);
@@ -13707,8 +13772,8 @@ impl<'ctx> Ir<'ctx> {
                                             let bv = self.v_int_from_i64(iv);
                                             if forin_boxed {
                                                 let cell = self.call1p("spid3r_cell_new", bv);
-                                                let cslot = self.alloca_entry("forin.cell");
-                                                self.builder.build_store(cslot, cell).unwrap();
+                                                let cslot = self.alloc_cell_slot("forin.cell");
+                                                self.store_cell_slot(cslot, cell);
                                                 self.declare(var, VarLoc::Cell(cslot));
                                             } else {
                                                 let lslot = self.temp_slot(bv);
@@ -13727,8 +13792,8 @@ impl<'ctx> Ir<'ctx> {
                                             let bv = self.v_float_from_f64(fv);
                                             if forin_boxed {
                                                 let cell = self.call1p("spid3r_cell_new", bv);
-                                                let cslot = self.alloca_entry("forin.cell");
-                                                self.builder.build_store(cslot, cell).unwrap();
+                                                let cslot = self.alloc_cell_slot("forin.cell");
+                                                self.store_cell_slot(cslot, cell);
                                                 self.declare(var, VarLoc::Cell(cslot));
                                             } else {
                                                 let lslot = self.temp_slot(bv);
@@ -13824,8 +13889,8 @@ impl<'ctx> Ir<'ctx> {
                     .unwrap_or(false);
                 if forin_boxed {
                     let cell = self.call1p("spid3r_cell_new", next);
-                    let slot = self.alloca_entry("forin.cell");
-                    self.builder.build_store(slot, cell).unwrap();
+                    let slot = self.alloc_cell_slot("forin.cell");
+                    self.store_cell_slot(slot, cell);
                     self.declare(var, VarLoc::Cell(slot));
                 } else {
                     let slot = self.temp_slot(next);
@@ -14685,8 +14750,8 @@ impl<'ctx> Ir<'ctx> {
             .unwrap_or(false);
         if boxed {
             let cell = self.call1p("spid3r_cell_new", v);
-            let slot = self.alloca_entry("cell");
-            self.builder.build_store(slot, cell).unwrap();
+            let slot = self.alloc_cell_slot("cell");
+            self.store_cell_slot(slot, cell);
             self.declare(name, VarLoc::Cell(slot));
         } else {
             let slot = self.alloc_v2_slot();
@@ -18531,6 +18596,7 @@ impl<'ctx> Ir<'ctx> {
             let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
             let saved_forin_slots = std::mem::take(&mut self.forin_slots);
             let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+            let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
             self.begin_v2_frame();
 
             let ret_int_slot = if ret_sc.as_deref() == Some("int") {
@@ -18630,8 +18696,8 @@ impl<'ctx> Ir<'ctx> {
                     };
                     if boxed_set.contains(&p.name) {
                         let cell = self.call1p("spid3r_cell_new", pv);
-                        let slot = self.builder.build_alloca(self.ptr_ty(), "mpc").unwrap();
-                        self.builder.build_store(slot, cell).unwrap();
+                        let slot = self.alloc_cell_slot("mpc");
+                        self.store_cell_slot(slot, cell);
                         self.declare(&p.name, VarLoc::Cell(slot));
                     } else {
                         let slot = self.alloc_v2_slot();
@@ -18701,7 +18767,9 @@ impl<'ctx> Ir<'ctx> {
             }
             self.emit_forin_cleanup_in_block(ret_bb);
             self.emit_ulist_cleanup_in_block(ret_bb);
+            self.emit_cell_cleanup_in_block(ret_bb);
             self.finish_v2_frame_if_used(fv, ret_bb);
+            self.cell_cleanup_slots = saved_cell_cleanup;
             self.ulist_cleanup_slots = saved_ulist_cleanup;
             self.forin_slots = saved_forin_slots;
             self.frame_slot_count = saved_frame_cnt;
@@ -18904,6 +18972,7 @@ impl<'ctx> Ir<'ctx> {
                 let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
                 let saved_forin_slots = std::mem::take(&mut self.forin_slots);
                 let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+                let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
                 let saved_field_cache = self.self_field_cache.take();
                 let saved_local_classes = std::mem::take(&mut self.local_classes);
                 let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
@@ -19072,8 +19141,8 @@ impl<'ctx> Ir<'ctx> {
                         };
                         if boxed_set.contains(&p.name) {
                             let cell = self.call1p("spid3r_cell_new", pv);
-                            let slot = self.builder.build_alloca(self.ptr_ty(), "rpc").unwrap();
-                            self.builder.build_store(slot, cell).unwrap();
+                            let slot = self.alloc_cell_slot("rpc");
+                            self.store_cell_slot(slot, cell);
                             self.declare(&p.name, VarLoc::Cell(slot));
                         } else {
                             let slot = self.alloc_v2_slot();
@@ -19148,11 +19217,13 @@ impl<'ctx> Ir<'ctx> {
 
                 self.emit_forin_cleanup_in_block(ret_bb);
                 self.emit_ulist_cleanup_in_block(ret_bb);
+                self.emit_cell_cleanup_in_block(ret_bb);
                 self.finish_v2_frame_if_used(fv, ret_bb);
                 self.nonesc_closures = saved_nonesc_closures;
                 self.nonesc_closure_ptrs = saved_nonesc_ptrs;
                 self.local_classes = saved_local_classes;
                 self.self_field_cache = saved_field_cache;
+                self.cell_cleanup_slots = saved_cell_cleanup;
                 self.ulist_cleanup_slots = saved_ulist_cleanup;
                 self.forin_slots = saved_forin_slots;
                 self.frame_slot_count = saved_frame_cnt;
@@ -19279,6 +19350,7 @@ impl<'ctx> Ir<'ctx> {
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
         let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+        let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
         let saved_field_cache = self.self_field_cache.take();
         let saved_local_classes = std::mem::take(&mut self.local_classes);
         let saved_nonesc_ptrs = std::mem::take(&mut self.nonesc_closure_ptrs);
@@ -19363,6 +19435,7 @@ impl<'ctx> Ir<'ctx> {
         self.nonesc_closure_ptrs = saved_nonesc_ptrs;
         self.local_classes = saved_local_classes;
         self.self_field_cache = saved_field_cache;
+        self.cell_cleanup_slots = saved_cell_cleanup;
         self.ulist_cleanup_slots = saved_ulist_cleanup;
         self.forin_slots = saved_forin_slots;
         self.frame_slot_count = saved_frame_cnt;
@@ -20500,6 +20573,7 @@ impl<'ctx> Ir<'ctx> {
         let saved_field_cache = self.self_field_cache.take();
         let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+        let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
         self.begin_v2_frame();
 
         // out + environment + argc + argv
@@ -21097,8 +21171,8 @@ impl<'ctx> Ir<'ctx> {
             };
             if boxed.contains(&p.name) {
                 let cell = self.call1p("spid3r_cell_new", a);
-                let slot = self.builder.build_alloca(ptr_ty, "pcell").unwrap();
-                self.builder.build_store(slot, cell).unwrap();
+                let slot = self.alloc_cell_slot("pcell");
+                self.store_cell_slot(slot, cell);
                 self.declare(&p.name, VarLoc::Cell(slot));
             } else {
                 let slot = self.alloc_v2_slot();
@@ -21116,11 +21190,14 @@ impl<'ctx> Ir<'ctx> {
 
         self.emit_forin_cleanup_in_block(ret_bb);
         self.emit_ulist_cleanup_in_block(ret_bb);
+        self.emit_cell_cleanup_in_block(ret_bb);
         if return_threw {
             self.emit_forin_cleanup_in_block(propagate_bb);
             self.emit_ulist_cleanup_in_block(propagate_bb);
+            self.emit_cell_cleanup_in_block(propagate_bb);
         }
         self.finish_v2_frame_ex(f, !leaf_no_frame);
+        self.cell_cleanup_slots = saved_cell_cleanup;
         self.ulist_cleanup_slots = saved_ulist_cleanup;
         self.forin_slots = saved_forin_slots;
         self.frame_slot_count = saved_frame_cnt;
@@ -21216,6 +21293,7 @@ impl<'ctx> Ir<'ctx> {
         let saved_field_cache = self.self_field_cache.take();
         let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+        let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
         self.begin_v2_frame();
 
         let out_ptr = f.get_nth_param(0).unwrap().into_pointer_value();
@@ -21329,8 +21407,8 @@ impl<'ctx> Ir<'ctx> {
                 };
                 if boxed_set.contains(&p.name) {
                     let cell = self.call1p("spid3r_cell_new", pv);
-                    let slot = self.builder.build_alloca(ptr_ty, "lpc").unwrap();
-                    self.builder.build_store(slot, cell).unwrap();
+                    let slot = self.alloc_cell_slot("lpc");
+                    self.store_cell_slot(slot, cell);
                     self.declare(&p.name, VarLoc::Cell(slot));
                 } else {
                     let slot = self.alloc_v2_slot();
@@ -21348,9 +21426,12 @@ impl<'ctx> Ir<'ctx> {
 
         self.emit_forin_cleanup_in_block(ret_bb);
         self.emit_ulist_cleanup_in_block(ret_bb);
+        self.emit_cell_cleanup_in_block(ret_bb);
         self.emit_forin_cleanup_in_block(propagate_bb);
         self.emit_ulist_cleanup_in_block(propagate_bb);
+        self.emit_cell_cleanup_in_block(propagate_bb);
         self.finish_v2_frame_ex(f, false);
+        self.cell_cleanup_slots = saved_cell_cleanup;
         self.ulist_cleanup_slots = saved_ulist_cleanup;
         self.forin_slots = saved_forin_slots;
         self.frame_slot_count = saved_frame_cnt;
@@ -21435,14 +21516,16 @@ impl<'ctx> Ir<'ctx> {
             let cnt = env_sources.len();
             let env = self.call_env_alloc(cnt);
             for (i, src) in env_sources.iter().enumerate() {
-                let cell = match src {
-                    VarLoc::Cell(slot) => self
-                        .builder
-                        .build_load(self.ptr_ty(), *slot, "cap")
-                        .unwrap()
-                        .into_pointer_value(),
+                let (cell, release_temp) = match src {
+                    VarLoc::Cell(slot) => (
+                        self.builder
+                            .build_load(self.ptr_ty(), *slot, "cap")
+                            .unwrap()
+                            .into_pointer_value(),
+                        false,
+                    ),
                     VarLoc::Local(s) | VarLoc::StrViewAscii { orig_slot: s, .. } => {
-                        self.call1p("spid3r_cell_new", *s)
+                        (self.call1p("spid3r_cell_new", *s), true)
                     }
                     VarLoc::LocalInt(slot) => {
                         let iv = self
@@ -21451,7 +21534,7 @@ impl<'ctx> Ir<'ctx> {
                             .unwrap()
                             .into_int_value();
                         let v = self.v_int_from_i64(iv);
-                        self.call1p("spid3r_cell_new", v)
+                        (self.call1p("spid3r_cell_new", v), true)
                     }
                     VarLoc::LocalFloat(slot) => {
                         let fv = self
@@ -21460,11 +21543,11 @@ impl<'ctx> Ir<'ctx> {
                             .unwrap()
                             .into_float_value();
                         let v = self.v_float_from_f64(fv);
-                        self.call1p("spid3r_cell_new", v)
+                        (self.call1p("spid3r_cell_new", v), true)
                     }
                     VarLoc::Upvalue(j) => {
                         let env = self.cur_env();
-                        self.call_env_slot(env, *j)
+                        (self.call_env_slot(env, *j), false)
                     }
                     VarLoc::UListI64(_)
                     | VarLoc::UListF64(_)
@@ -21473,6 +21556,11 @@ impl<'ctx> Ir<'ctx> {
                     | VarLoc::MapViewSsoI64 { .. } => unreachable!(),
                 };
                 self.call_env_set_slot(env, i, cell);
+                if release_temp {
+                    // `spid3r_env_set_slot` retained its own Arc ref; release
+                    // the temporary ref returned by `spid3r_cell_new` (`BUG-003`).
+                    self.call_void1p("spid3r_cell_release", cell);
+                }
             }
             env
         };
@@ -21579,6 +21667,7 @@ impl<'ctx> Ir<'ctx> {
         let saved_frame_cnt = std::mem::replace(&mut self.frame_slot_count, 0);
         let saved_forin_slots = std::mem::take(&mut self.forin_slots);
         let saved_ulist_cleanup = std::mem::take(&mut self.ulist_cleanup_slots);
+        let saved_cell_cleanup = std::mem::take(&mut self.cell_cleanup_slots);
         self.begin_v2_frame();
         let saved = (
             self.env_param.take(),
@@ -21774,6 +21863,17 @@ impl<'ctx> Ir<'ctx> {
         for slot in entry_forin {
             self.emit_free_forin_slot(slot);
         }
+        let entry_cells = self.cell_cleanup_slots.clone();
+        for slot in entry_cells {
+            let ptr = self
+                .builder
+                .build_load(self.ptr_ty(), slot, "cell.rel.p")
+                .unwrap()
+                .into_pointer_value();
+            self.call_void1p("spid3r_cell_release", ptr);
+            let null_p = self.null_ptr();
+            self.builder.build_store(slot, null_p).unwrap();
+        }
         self.store_v2_inline(out_ptr, crate::value::ValueV2::TAG_NULL, self.i64c(0));
         let f_exit = self.tramp("spid3r_frame_exit", &[], None);
         self.builder.build_call(f_exit, &[], "").unwrap();
@@ -21791,6 +21891,7 @@ impl<'ctx> Ir<'ctx> {
         self.builder.build_unconditional_branch(body_bb).unwrap();
 
         self.finish_v2_frame(entry);
+        self.cell_cleanup_slots = saved_cell_cleanup;
         self.ulist_cleanup_slots = saved_ulist_cleanup;
         self.forin_slots = saved_forin_slots;
         self.static_globals_arr = saved_static_globals.0;

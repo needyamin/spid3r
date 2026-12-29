@@ -943,20 +943,19 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// 2026-10-21 — mutex scope discipline (audit F-5c and the panic-guard gap).
+// 2026-12-29 — task-owned mutex/rwlock lifetime (bugs.html OBS-003).
 //
-// The VM never recorded `mu.lock()` on the call frame, so a mutex locked
-// inside a function stayed locked forever after the function returned — a
-// hang where the tree engine released the lock at the call boundary. Both
-// engines now record the lock and release it when the frame goes away, and
-// an explicit `unlock` disarms the recorded token so the frame-exit release
-// cannot free a lock another task legitimately holds.
+// Explicit `lock()`/`unlock()` and `read_lock()`/`write_lock()` stay held
+// across helper function returns and block exits (`if`, `while`, `for`) until
+// explicitly unlocked or until the holding task exits / aborts / unwinds.
+// Scoped exception-safe locking uses `with`/`query`/`with_read`/`with_write`
+// or `defer`/`try`/`finally`.
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_mutex_locked_in_a_returned_function_is_released() {
-    // Must terminate on both engines: `hold` locks and returns without
-    // unlocking; the spawned task then needs the same mutex.
+fn a_mutex_locked_in_a_returned_task_is_released() {
+    // A spawned task that locks `mu` and exits without unlocking must release
+    // `mu` on task exit so `main` can acquire it without deadlocking.
     let src = r#"
         fn hold(mu) {
             mu.lock();
@@ -964,13 +963,13 @@ fn a_mutex_locked_in_a_returned_function_is_released() {
         }
         fn main() {
             let mu = mutex(0);
-            hold(mu);
             let t = spawn fn() {
-                mu.lock();
-                mu.unlock();
+                hold(mu);
                 return 0;
             };
             t.join();
+            mu.lock();
+            mu.unlock();
             println("no-deadlock");
             return 0;
         }
@@ -979,10 +978,137 @@ fn a_mutex_locked_in_a_returned_function_is_released() {
         let out = run_with(src, engine, DEFAULT_TIMEOUT, &[]);
         assert!(
             !out.timed_out,
-            "[{}] mutex was not released when the locking function returned",
+            "[{}] mutex was not released when the locking task exited",
             engine
         );
         assert_eq!(out.stdout_lines(), vec!["no-deadlock"], "[{}]", engine);
+    }
+}
+
+#[test]
+fn obs003_cross_function_and_block_mutex_and_rwlock_hold_until_unlock() {
+    let src = r#"
+        fn lock_only(m) { let _v = m.lock(); }
+        fn unlock_only(m) { m.unlock(); }
+        fn rlock_only(rw) { let _v = rw.read_lock(); }
+        fn runlock_only(rw) { rw.read_unlock(); }
+        fn wlock_only(rw) { let _v = rw.write_lock(); }
+        fn wunlock_only(rw) { rw.write_unlock(); }
+
+        fn main() -> int {
+            // 1. Mutex held across helper function return.
+            let m = mutex(0);
+            let ch = channel();
+            let t1 = spawn fn() {
+                lock_only(m);
+                ch.send(1);
+                let s0 = now_ms();
+                while now_ms() - s0 < 80 { sleep_ms(5); }
+                unlock_only(m);
+                return 1;
+            };
+            let t2 = spawn fn() {
+                let _g = ch.recv();
+                let s0 = now_ms();
+                let _v = m.lock();
+                let waited = now_ms() - s0;
+                m.unlock();
+                return waited;
+            };
+            let _a = t1.join();
+            let waited = t2.join();
+            assert(waited >= 40, "expected cross-function mutex wait >= 40ms, got " + string(waited));
+
+            // 2. Mutex held across `if` block and loop body.
+            let flag = true;
+            if flag {
+                m.lock();
+            }
+            let c1 = spawn fn() {
+                let s0 = now_ms();
+                m.lock();
+                let w = now_ms() - s0;
+                m.unlock();
+                return w;
+            };
+            sleep_ms(60);
+            m.unlock();
+            assert(c1.join() >= 30, "mutex locked in if-block was released early");
+
+            for i in [0] {
+                m.lock();
+            }
+            let c2 = spawn fn() {
+                let s0 = now_ms();
+                m.lock();
+                let w = now_ms() - s0;
+                m.unlock();
+                return w;
+            };
+            sleep_ms(60);
+            m.unlock();
+            assert(c2.join() >= 30, "mutex locked in loop body was released early");
+
+            // 3. RwLock held across helper function returns.
+            let rw = rwlock(0);
+            rlock_only(rw);
+            assert_eq(rw.try_write_lock(), false);
+            runlock_only(rw);
+
+            wlock_only(rw);
+            assert_eq(rw.try_read_lock(), false);
+            assert_eq(rw.try_write_lock(), false);
+            wunlock_only(rw);
+            assert_eq(rw.try_write_lock(), true);
+            rw.write_unlock();
+
+            println("obs003-ok");
+            return 0;
+        }
+    "#;
+    for engine in ["tree", "vm"] {
+        let out = run_with(src, engine, DEFAULT_TIMEOUT, &[]);
+        assert!(!out.timed_out, "[{}] obs003 timed out", engine);
+        assert_eq!(
+            out.stdout_lines(),
+            vec!["obs003-ok"],
+            "[{}] stderr={}",
+            engine,
+            out.stderr
+        );
+    }
+
+    #[cfg(feature = "native")]
+    {
+        let dir = std::env::temp_dir().join(format!("spid3r_obs003_nat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_p = dir.join("obs003.matrix");
+        let exe_p = dir.join(if cfg!(windows) {
+            "obs003.exe"
+        } else {
+            "obs003"
+        });
+        std::fs::write(&src_p, src).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_spid3r"))
+            .args([
+                "build",
+                src_p.to_str().unwrap(),
+                "-o",
+                exe_p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        if build.status.success() {
+            let run = std::process::Command::new(&exe_p).output().unwrap();
+            assert!(
+                run.status.success(),
+                "obs003 native failed: stderr={}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "obs003-ok");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

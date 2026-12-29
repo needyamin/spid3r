@@ -198,10 +198,6 @@ struct CallFrame {
     /// calls); the enclosing-captured cells live on the `VmFunc` instance in
     /// `func.upvalues[own..]` and are shared intentionally.
     own_cells: Vec<UpvalueCell>,
-    /// Mutexes locked in this frame (released on return, like `finally`).
-    /// Each token unlocks its mutex when dropped, so a panic unwinding
-    /// through the VM cannot leave a user mutex locked.
-    guards: Vec<crate::sched::MutexGuardToken>,
     /// When `Some`, `OpReturn` from this frame pushes this value instead of
     /// the function's own return (used by class constructors).
     ctor_result: Option<Value>,
@@ -255,6 +251,10 @@ pub struct Vm {
     /// own local `coverage` with zero per-instruction locking, then merges into
     /// this sink when finishing (and on `Drop` for child VMs).
     shared_coverage: Option<Arc<Mutex<coverage::Coverage>>>,
+    /// Mutex and rwlock guards held by this task (`OBS-003`). Task-owned so
+    /// explicit `lock()`/`unlock()` spans helper functions and blocks, while
+    /// task exit, fatal abort, or unwind releases any forgotten lock.
+    guards: Vec<crate::sched::MutexGuardToken>,
     /// Opcode profiler (`spid3r run --prof`); `None` in normal runs, so the
     /// hot loop pays a single well-predicted `Option` check per instruction.
     prof: Option<Profiler>,
@@ -1031,6 +1031,7 @@ fn vm_index2_get_vec(
 
 impl Drop for Vm {
     fn drop(&mut self) {
+        self.guards.clear();
         if self.is_child_vm {
             self.flush_coverage_to_shared();
         }
@@ -1058,6 +1059,7 @@ impl Vm {
             obs: 0,
             coverage: None,
             shared_coverage: None,
+            guards: Vec::new(),
             prof: None,
             invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
@@ -1319,6 +1321,7 @@ impl Vm {
             obs: 0,
             coverage: None,
             shared_coverage: None,
+            guards: Vec::new(),
             prof: None,
             invoke_cache: Vec::new(),
             invoke_pics: Vec::new(),
@@ -1723,6 +1726,10 @@ impl Vm {
                 None => Ok(0),
             }
         })();
+        // Release any lock forgotten by `main` before waiting on remaining
+        // tasks (OBS-003), so teardown cannot deadlock against a task waiting
+        // on a lock `main` never unlocked.
+        self.guards.clear();
         // Join-on-exit (audit A-3): the VM runs on the caller thread, so wait
         // for tasks `main` left running before reporting the exit code.
         // GUI mode defers this drain until the window loop tears down.
@@ -4806,9 +4813,9 @@ impl Vm {
                                 if mname == "lock" && argc == 0 {
                                     match m.lock() {
                                         Ok(v) => {
-                                            self.frames[nf].guards.push(
-                                                crate::sched::MutexGuardToken::new(m.clone()),
-                                            );
+                                            self.guards.push(crate::sched::MutexGuardToken::new(
+                                                m.clone(),
+                                            ));
                                             self.reg_stack[self.frames[nf].slot_base + recv_idx] =
                                                 v;
                                             continue;
@@ -4821,11 +4828,15 @@ impl Vm {
                                 }
                                 if mname == "unlock" && argc == 0 {
                                     m.unlock();
-                                    for g in self.frames[nf].guards.iter_mut() {
-                                        if let Some(held) = g.mutex() {
-                                            if std::sync::Arc::ptr_eq(held, &m) {
-                                                g.disarm();
-                                            }
+                                    let mut i = self.guards.len();
+                                    while i > 0 {
+                                        i -= 1;
+                                        if self.guards[i]
+                                            .mutex()
+                                            .is_some_and(|held| std::sync::Arc::ptr_eq(held, &m))
+                                        {
+                                            self.guards[i].disarm();
+                                            self.guards.swap_remove(i);
                                         }
                                     }
                                     self.reg_stack[self.frames[nf].slot_base + recv_idx] =
@@ -4848,7 +4859,7 @@ impl Vm {
                                 if mname == "read_lock" && argc == 0 {
                                     match rw.read_lock() {
                                         Ok(v) => {
-                                            self.frames[nf].guards.push(
+                                            self.guards.push(
                                                 crate::sched::MutexGuardToken::new_rw_read(
                                                     rw.clone(),
                                                 ),
@@ -4866,7 +4877,7 @@ impl Vm {
                                 if mname == "try_read_lock" && argc == 0 {
                                     let ok = rw.try_read_lock();
                                     if ok {
-                                        self.frames[nf].guards.push(
+                                        self.guards.push(
                                             crate::sched::MutexGuardToken::new_rw_read(rw.clone()),
                                         );
                                     }
@@ -4877,12 +4888,13 @@ impl Vm {
                                 if mname == "read_unlock" && argc == 0 {
                                     match rw.read_unlock() {
                                         Ok(()) => {
-                                            for g in self.frames[nf].guards.iter_mut().rev() {
-                                                if let Some(held) = g.rw_read() {
-                                                    if std::sync::Arc::ptr_eq(held, &rw) {
-                                                        g.disarm();
-                                                        break;
-                                                    }
+                                            for i in (0..self.guards.len()).rev() {
+                                                if self.guards[i].rw_read().is_some_and(|held| {
+                                                    std::sync::Arc::ptr_eq(held, &rw)
+                                                }) {
+                                                    self.guards[i].disarm();
+                                                    self.guards.swap_remove(i);
+                                                    break;
                                                 }
                                             }
                                             self.reg_stack[self.frames[nf].slot_base + recv_idx] =
@@ -4898,7 +4910,7 @@ impl Vm {
                                 if mname == "write_lock" && argc == 0 {
                                     match rw.write_lock() {
                                         Ok(v) => {
-                                            self.frames[nf].guards.push(
+                                            self.guards.push(
                                                 crate::sched::MutexGuardToken::new_rw_write(
                                                     rw.clone(),
                                                 ),
@@ -4916,7 +4928,7 @@ impl Vm {
                                 if mname == "try_write_lock" && argc == 0 {
                                     let ok = rw.try_write_lock();
                                     if ok {
-                                        self.frames[nf].guards.push(
+                                        self.guards.push(
                                             crate::sched::MutexGuardToken::new_rw_write(rw.clone()),
                                         );
                                     }
@@ -4927,12 +4939,13 @@ impl Vm {
                                 if mname == "write_unlock" && argc == 0 {
                                     match rw.write_unlock() {
                                         Ok(()) => {
-                                            for g in self.frames[nf].guards.iter_mut().rev() {
-                                                if let Some(held) = g.rw_write() {
-                                                    if std::sync::Arc::ptr_eq(held, &rw) {
-                                                        g.disarm();
-                                                        break;
-                                                    }
+                                            for i in (0..self.guards.len()).rev() {
+                                                if self.guards[i].rw_write().is_some_and(|held| {
+                                                    std::sync::Arc::ptr_eq(held, &rw)
+                                                }) {
+                                                    self.guards[i].disarm();
+                                                    self.guards.swap_remove(i);
+                                                    break;
                                                 }
                                             }
                                             self.reg_stack[self.frames[nf].slot_base + recv_idx] =
@@ -5675,11 +5688,6 @@ impl Vm {
                     }
                     let ctor = self.frames[nf].ctor_result.take();
                     let ret_or_ctor = ctor.unwrap_or(ret);
-                    if !self.frames[nf].guards.is_empty() {
-                        // Dropping the tokens unlocks the mutexes (and wakes
-                        // any waiter).
-                        let _ = std::mem::take(&mut self.frames[nf].guards);
-                    }
                     let _ = self.pop_frame();
                     self.depth = self.depth.saturating_sub(1);
                     if self.frames.len() == self.stop {
@@ -5825,10 +5833,6 @@ impl Vm {
                         }
                         let ctor = self.frames[nf].ctor_result.take();
                         let ret_or_ctor = ctor.unwrap_or(ret);
-                        if !self.frames[nf].guards.is_empty() {
-                            // Dropping the tokens unlocks the mutexes.
-                            let _ = std::mem::take(&mut self.frames[nf].guards);
-                        }
                         let _ = self.pop_frame();
                         self.depth = self.depth.saturating_sub(1);
                         if self.frames.len() == self.stop {
@@ -5937,6 +5941,7 @@ impl Vm {
                         // `join`/`await` rethrow is structural: `catch` on the
                         // joining side rebinds the original value (audit A-9).
                         let run_res = vm.run_function(fd, Vec::new());
+                        vm.guards.clear();
                         vm.flush_coverage_to_shared();
                         match run_res {
                             Ok(v) => crate::sched::TaskOutcome {
@@ -6676,7 +6681,6 @@ impl Vm {
             ret_stack_top: callee_base,
             captured: Vec::new(),
             own_cells,
-            guards: Vec::new(),
             ctor_result: None,
             forin_gens: Vec::new(),
         });
@@ -6910,10 +6914,11 @@ impl Vm {
             // keep running. Tear the run down to its boundary so the caller
             // resumes on a clean frame stack.
             while self.frames.len() > self.stop {
-                let _nf = self.frames.len() - 1;
-                let _ = std::mem::take(&mut self.frames[_nf].guards);
                 let _ = self.pop_frame();
                 self.depth = self.depth.saturating_sub(1);
+            }
+            if self.stop == 0 {
+                self.guards.clear();
             }
             self.handlers.clear();
             self.error = None;
@@ -6933,12 +6938,6 @@ impl Vm {
                 // Tear this run's frames down to the boundary so the outer run
                 // resumes on a clean stack.
                 while self.frames.len() > self.stop {
-                    let nf = self.frames.len() - 1;
-                    if !self.frames[nf].guards.is_empty() {
-                        // Dropping the tokens unlocks the mutexes (and wakes
-                        // any waiter).
-                        let _ = std::mem::take(&mut self.frames[nf].guards);
-                    }
                     let _ = self.pop_frame();
                     self.depth = self.depth.saturating_sub(1);
                 }
@@ -6946,11 +6945,6 @@ impl Vm {
                 return Err(err);
             }
             while self.frames.len() > h.frame_depth {
-                let nf = self.frames.len() - 1;
-                if !self.frames[nf].guards.is_empty() {
-                    // Dropping the tokens unlocks the mutexes.
-                    let _ = std::mem::take(&mut self.frames[nf].guards);
-                }
                 let _ = self.pop_frame();
                 self.depth = self.depth.saturating_sub(1);
             }
@@ -8994,7 +8988,6 @@ impl Vm {
                     .handlers
                     .last()
                     .is_some_and(|h| h.frame_depth == self.frames.len())
-                && self.frames[nf].guards.is_empty()
                 && self.frames[nf].ctor_result.is_none()
             {
                 let func_arc = self.frames[nf].func.clone();
@@ -10990,7 +10983,6 @@ impl Vm {
                                                     ret_stack_top: callee_base,
                                                     captured: Vec::new(),
                                                     own_cells: Vec::new(),
-                                                    guards: Vec::new(),
                                                     ctor_result: None,
                                                     forin_gens: Vec::new(),
                                                 });
@@ -11113,7 +11105,6 @@ impl Vm {
                                     ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
-                                    guards: Vec::new(),
                                     ctor_result: None,
                                     forin_gens: Vec::new(),
                                 });
@@ -11864,7 +11855,6 @@ impl Vm {
                                                     ret_stack_top: callee_base,
                                                     captured: Vec::new(),
                                                     own_cells: Vec::new(),
-                                                    guards: Vec::new(),
                                                     ctor_result: None,
                                                     forin_gens: Vec::new(),
                                                 });
@@ -11979,7 +11969,6 @@ impl Vm {
                                     ret_stack_top: ret_top,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
-                                    guards: Vec::new(),
                                     ctor_result: None,
                                     forin_gens: Vec::new(),
                                 });
@@ -12700,7 +12689,6 @@ impl Vm {
                         .handlers
                         .last()
                         .is_some_and(|h| h.frame_depth == self.frames.len())
-                        || !self.frames[nf].guards.is_empty()
                         || self.frames[nf].ctor_result.is_some()
                         || !self.frames[nf].forin_gens.is_empty()
                     {
@@ -12734,7 +12722,6 @@ impl Vm {
                             && popped.func.own_upvalues == 0
                             && popped.captured.is_empty()
                             && popped.own_cells.is_empty()
-                            && popped.guards.is_empty()
                             && popped.ctor_result.is_none()
                             && popped.forin_gens.is_empty()
                         {
@@ -13730,7 +13717,6 @@ impl Vm {
                                     ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
-                                    guards: Vec::new(),
                                     ctor_result: None,
                                     forin_gens: Vec::new(),
                                 });
@@ -14009,7 +13995,6 @@ impl Vm {
                                     ret_stack_top: callee_base,
                                     captured: Vec::new(),
                                     own_cells: Vec::new(),
-                                    guards: Vec::new(),
                                     ctor_result: None,
                                     forin_gens: Vec::new(),
                                 });

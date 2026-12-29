@@ -2284,3 +2284,172 @@ fn native_release_builds_are_bit_reproducible() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// BUG-002: two modules importing DIFFERENT files under the same alias name
+/// (plus same-alias collision with the entry program, plain-imported modules
+/// with colliding aliases, and shared-module state across two aliases) must
+/// match tree/VM semantics in AOT release builds.
+#[test]
+fn native_bug002_module_aliases_are_scoped_per_file() {
+    if !native_available() {
+        eprintln!("skip: LLVM-C.dll not found");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("spid3r_nat_bug002_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+
+    std::fs::write(
+        root.join("a1.matrix"),
+        "public fn one() -> string { return \"one\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("a2.matrix"),
+        "public fn two() -> string { return \"two\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("shared.matrix"),
+        "let count = 0;\npublic fn bump() -> int { count = count + 1; return count; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("mod_a.matrix"),
+        "import \"a1\" as x;\nimport \"shared\" as s;\npublic fn fa() -> string { return x.one() + \":\" + string(s.bump()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("mod_b.matrix"),
+        "import \"a2\" as x;\nimport \"shared\" as s;\npublic fn fb() -> string { return x.two() + \":\" + string(s.bump()); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("plain_c.matrix"),
+        "import \"a1\" as x;\npublic fn fc() -> string { return x.one(); }\n",
+    )
+    .unwrap();
+    let top = root.join("top.matrix");
+    std::fs::write(
+        &top,
+        "import \"a2\" as x;\nimport \"mod_a\" as ma;\nimport \"mod_b\" as mb;\nimport \"plain_c\";\nfn main() -> int {\n    println(\"A=\" + ma.fa() + \" B=\" + mb.fb() + \" C=\" + fc() + \" T=\" + x.two());\n    return 0;\n}\n",
+    )
+    .unwrap();
+
+    let top_s = top.to_str().unwrap();
+    let tree = out(&["run", "--engine", "tree", top_s]).expect("tree run");
+    let vm = out(&["run", "--engine", "vm", top_s]).expect("vm run");
+    let exe = root.join(if cfg!(windows) { "top.exe" } else { "top" });
+    let exe_s = exe.to_str().unwrap();
+    out(&["build", "--release", top_s, "-o", exe_s]).expect("native release build");
+    let native = run_exe(exe_s).expect("native run");
+    assert_eq!(tree, "A=one:1 B=two:2 C=one T=two\n");
+    assert_eq!(tree, vm);
+    assert_eq!(tree, native);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// BUG-003 + OBS-004: refcounted `Arc<UpvalueSlot>` / `ClosureEnv` prevents
+/// AOT leaks when functions capture fresh arena-holding class instances, lists,
+/// or maps in closures (including early-return branches before a spawn), while
+/// preserving shared mutable closure state across calls and spawned tasks.
+#[test]
+fn native_bug003_obs004_closure_capture_does_not_leak_cells() {
+    if !native_available() {
+        eprintln!("skip: LLVM-C.dll not found");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("spid3r_nat_bug003_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+    let src = root.join("repro_leak.matrix");
+    let exe = root.join(if cfg!(windows) {
+        "repro_leak.exe"
+    } else {
+        "repro_leak"
+    });
+    std::fs::write(
+        &src,
+        r#"class Budget {
+    private let _arena;
+    private let _tag: int;
+    fn new(tag: int) {
+        self._arena = arena_slice(65536);
+        self._tag = tag;
+    }
+    public fn tag(self) -> int { return self._tag; }
+}
+
+fn run_select(budget, do_spawn: bool) -> int {
+    let local_list = [1, 2, 3];
+    let local_map = map("k", budget.tag());
+    if not do_spawn {
+        // Mirrors early return before a `spawn fn()` that captures `budget`,
+        // `local_list`, and `local_map`.
+        return local_map["k"];
+    }
+    let t = spawn fn() {
+        return budget.tag() + len(local_list) + local_map["k"];
+    };
+    return t.join();
+}
+
+fn make_counter(start: int) {
+    let n = start;
+    return fn(delta: int) -> int {
+        n = n + delta;
+        return n;
+    };
+}
+
+fn main() -> int {
+    let sum = 0;
+    let i = 0;
+    while i < 1500 {
+        let b = new Budget(i % 7);
+        sum = sum + run_select(b, false);
+        i = i + 1;
+    }
+    let _ = gc_collect();
+    let live_early = gc_live_cells();
+
+    let sp = 0;
+    let j = 0;
+    while j < 200 {
+        let b = new Budget(j % 5);
+        sp = sp + run_select(b, true);
+        j = j + 1;
+    }
+    let _ = gc_collect();
+    let live_spawn = gc_live_cells();
+
+    // Escaping closure must still share mutable captured state safely.
+    let c = make_counter(10);
+    let r1 = c(5);
+    let r2 = c(7);
+    let t = spawn fn() { return c(20); };
+    let r3 = t.join();
+
+    println("sum=" + string(sum) + " sp=" + string(sp) + " ctr=" + string(r1) + "," + string(r2) + "," + string(r3));
+    println("early_ok=" + string(live_early < 200) + " spawn_ok=" + string(live_spawn < 200));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let src_s = src.to_str().unwrap();
+    let exe_s = exe.to_str().unwrap();
+    out(&["build", "--release", src_s, "-o", exe_s]).expect("native release build");
+    let out_s = run_exe(exe_s).expect("native run");
+    assert!(
+        out_s.contains("ctr=15,22,42\n"),
+        "escaping closure state broken:\n{}",
+        out_s
+    );
+    assert!(
+        out_s.contains("early_ok=true spawn_ok=true\n"),
+        "AOT leaked captured cells:\n{}",
+        out_s
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

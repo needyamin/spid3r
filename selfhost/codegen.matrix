@@ -97,6 +97,7 @@ public fn new_codegen() {
     st["fstack"] = [];
     st["forin_slots"] = [];
     st["ulist_cleanup_slots"] = [];
+    st["cell_cleanup_slots"] = [];
     st["shadowed_builtins"] = map();
     st["tmp"] = 0;
     st["fn_counter"] = 0;
@@ -340,6 +341,44 @@ fn cg_emit_ulist_cleanup_in_block(st, bb) {
         }
         let p = LLVMBuildLoad2(st["builder"], st["ptr"], entry[0], "ul.free.p");
         call_void1p(st, fn_name, p);
+        i += 1;
+    }
+    if cur != null {
+        LLVMPositionBuilderAtEnd(st["builder"], cur);
+    }
+    return;
+}
+
+fn cg_alloc_cell_slot(st, name) {
+    let slot = cg_alloca_entry_null_ptr(st, name);
+    st["cell_cleanup_slots"].push(slot);
+    return slot;
+}
+
+fn cg_store_cell_slot(st, slot, cell) {
+    let old = LLVMBuildLoad2(st["builder"], st["ptr"], slot, "cell.old");
+    call_void1p(st, "spid3r_cell_release", old);
+    LLVMBuildStore(st["builder"], cell, slot);
+    return;
+}
+
+fn cg_emit_cell_cleanup_in_block(st, bb) {
+    let slots = st["cell_cleanup_slots"];
+    if slots.len() == 0 {
+        return;
+    }
+    let cur = cur_block(st);
+    let first = LLVMGetFirstInstruction(bb);
+    if first != null {
+        LLVMPositionBuilderBefore(st["builder"], first);
+    } else {
+        LLVMPositionBuilderAtEnd(st["builder"], bb);
+    }
+    let i = 0;
+    while i < slots.len() {
+        let p = LLVMBuildLoad2(st["builder"], st["ptr"], slots[i], "cell.rel.p");
+        call_void1p(st, "spid3r_cell_release", p);
+        LLVMBuildStore(st["builder"], null_ptr(st), slots[i]);
         i += 1;
     }
     if cur != null {
@@ -4227,8 +4266,8 @@ fn bind_declaration(st, name, v) {
     }
     if st["boxed"].has(name) {
         let cell = call1p(st, "spid3r_cell_new", v);
-        let slot = alloca_entry(st, "cell");
-        LLVMBuildStore(st["builder"], cell, slot);
+        let slot = cg_alloc_cell_slot(st, "cell");
+        cg_store_cell_slot(st, slot, cell);
         cg_declare(st, name, ["C", slot]);
         return;
     }
@@ -5069,8 +5108,8 @@ fn compile_forin(st, s) {
                     let bv = v_int_from_i64(st, iv);
                     if var_boxed {
                         let cell = call1p(st, "spid3r_cell_new", bv);
-                        let cslot = alloca_entry(st, "forin.cell");
-                        LLVMBuildStore(st["builder"], cell, cslot);
+                        let cslot = cg_alloc_cell_slot(st, "forin.cell");
+                        cg_store_cell_slot(st, cslot, cell);
                         cg_declare(st, var, ["C", cslot]);
                     } else {
                         let lslot = temp_slot(st, bv);
@@ -5087,8 +5126,8 @@ fn compile_forin(st, s) {
                     let bv = v_float_from_f64(st, fv);
                     if var_boxed {
                         let cell = call1p(st, "spid3r_cell_new", bv);
-                        let cslot = alloca_entry(st, "forin.cell");
-                        LLVMBuildStore(st["builder"], cell, cslot);
+                        let cslot = cg_alloc_cell_slot(st, "forin.cell");
+                        cg_store_cell_slot(st, cslot, cell);
                         cg_declare(st, var, ["C", cslot]);
                     } else {
                         let lslot = temp_slot(st, bv);
@@ -5133,8 +5172,8 @@ fn compile_forin(st, s) {
     cg_push_scope(st);
     if st["boxed"].has(var) {
         let cell = call1p(st, "spid3r_cell_new", next);
-        let slot = alloca_entry(st, "forin.cell");
-        LLVMBuildStore(st["builder"], cell, slot);
+        let slot = cg_alloc_cell_slot(st, "forin.cell");
+        cg_store_cell_slot(st, slot, cell);
         cg_declare(st, var, ["C", slot]);
     } else {
         let slot = temp_slot(st, next);
@@ -5651,8 +5690,10 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
     let saved_v2_cnt = st["v2_frame_cnt"];
     let saved_forin_slots = st["forin_slots"];
     let saved_ulist_cleanup = st["ulist_cleanup_slots"];
+    let saved_cell_cleanup = st["cell_cleanup_slots"];
     st["forin_slots"] = [];
     st["ulist_cleanup_slots"] = [];
+    st["cell_cleanup_slots"] = [];
     cg_begin_v2_frame(st);
 
     let boxed = boxing_set(proto);
@@ -5801,8 +5842,8 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
         }
         if boxed.has(p[1]) {
             let cell = call1p(st, "spid3r_cell_new", a);
-            let slot = alloca_entry(st, "pcell");
-            LLVMBuildStore(st["builder"], cell, slot);
+            let slot = cg_alloc_cell_slot(st, "pcell");
+            cg_store_cell_slot(st, slot, cell);
             cg_declare(st, p[1], ["C", slot]);
         } else {
             let slot = cg_alloc_v2_slot(st);
@@ -5820,7 +5861,9 @@ fn cg_compile_function(st, proto, caps, name_hint, self_offset) {
 
     cg_emit_forin_cleanup_in_block(st, ret_bb);
     cg_emit_ulist_cleanup_in_block(st, ret_bb);
+    cg_emit_cell_cleanup_in_block(st, ret_bb);
     cg_finish_v2_frame_ex(st, f, not leaf_no_gc);
+    st["cell_cleanup_slots"] = saved_cell_cleanup;
     st["ulist_cleanup_slots"] = saved_ulist_cleanup;
     st["forin_slots"] = saved_forin_slots;
     st["v2_frame_ph"] = saved_v2_ph;
@@ -5883,6 +5926,7 @@ fn compile_closure(st, proto) {
         while j < env_sources.len() {
             let src = env_sources[j];
             let cell = null;
+            let release_temp = false;
             if src[0] == "C" {
                 cell = LLVMBuildLoad2(st["builder"], st["ptr"], src[1], "cap");
             } else if src[0] == "L" or src[0] == "SVA" {
@@ -5892,10 +5936,14 @@ fn compile_closure(st, proto) {
                 }
                 // Under DP-1 ValueV2, slot_p IS the *const ValueV2 slot.
                 cell = call1p(st, "spid3r_cell_new", slot_p);
+                release_temp = true;
             } else {
                 cell = call1p_i64(st, "spid3r_env_slot", st["env"], src[1]);
             }
             call_void2p_i64(st, "spid3r_env_set_slot", env, j, cell);
+            if release_temp {
+                call_void1p(st, "spid3r_cell_release", cell);
+            }
             j += 1;
         }
     }
@@ -6173,8 +6221,10 @@ fn build_entry(st, prog) {
     let saved_v2_cnt = st["v2_frame_cnt"];
     let saved_forin_slots = st["forin_slots"];
     let saved_ulist_cleanup = st["ulist_cleanup_slots"];
+    let saved_cell_cleanup = st["cell_cleanup_slots"];
     st["forin_slots"] = [];
     st["ulist_cleanup_slots"] = [];
+    st["cell_cleanup_slots"] = [];
     cg_begin_v2_frame(st);
     let saved_exc = st["exc"];
     let saved_scopes = st["scopes"];
@@ -6246,11 +6296,19 @@ fn build_entry(st, prog) {
         cg_free_forin_slot(st, st["forin_slots"][efi]);
         efi += 1;
     }
+    let eci = 0;
+    while eci < st["cell_cleanup_slots"].len() {
+        let cp = LLVMBuildLoad2(st["builder"], st["ptr"], st["cell_cleanup_slots"][eci], "cell.rel.p");
+        call_void1p(st, "spid3r_cell_release", cp);
+        LLVMBuildStore(st["builder"], null_ptr(st), st["cell_cleanup_slots"][eci]);
+        eci += 1;
+    }
     cg_store_v2_inline(st, out_ptr, 0, i64c(st, 0));
     let f_exit = tramp(st, "spid3r_frame_exit", [], null);
     emit_call(st, f_exit, [], "");
     LLVMBuildRetVoid(st["builder"]);
     cg_finish_v2_frame(st, entry);
+    st["cell_cleanup_slots"] = saved_cell_cleanup;
     st["ulist_cleanup_slots"] = saved_ulist_cleanup;
     st["shadowed_builtins"] = saved_shadowed;
     st["forin_slots"] = saved_forin_slots;
@@ -7999,8 +8057,10 @@ fn cg_try_compile_raw_call(st, name, args) {
         st["fstack"] = [];
         let saved_forin_slots = st["forin_slots"];
         let saved_ulist_cleanup = st["ulist_cleanup_slots"];
+        let saved_cell_cleanup = st["cell_cleanup_slots"];
         st["forin_slots"] = [];
         st["ulist_cleanup_slots"] = [];
+        st["cell_cleanup_slots"] = [];
         st["is_entry"] = false;
         st["int_locals"] = int_locals;
         st["float_locals"] = float_locals;
@@ -8043,8 +8103,8 @@ fn cg_try_compile_raw_call(st, name, args) {
                 }
                 if boxed.has(pname) {
                     let cell = call1p(st, "spid3r_cell_new", bv);
-                    let slot = alloca_entry(st, "pcell");
-                    LLVMBuildStore(st["builder"], cell, slot);
+                    let slot = cg_alloc_cell_slot(st, "pcell");
+                    cg_store_cell_slot(st, slot, cell);
                     cg_declare(st, pname, ["C", slot]);
                 } else {
                     let slot = cg_alloc_v2_slot(st);
@@ -8089,7 +8149,9 @@ fn cg_try_compile_raw_call(st, name, args) {
 
         cg_emit_forin_cleanup_in_block(st, ret_bb);
         cg_emit_ulist_cleanup_in_block(st, ret_bb);
+        cg_emit_cell_cleanup_in_block(st, ret_bb);
         cg_finish_v2_frame_if_used(st, fv, ret_bb);
+        st["cell_cleanup_slots"] = saved_cell_cleanup;
         st["ulist_cleanup_slots"] = saved_ulist_cleanup;
         st["forin_slots"] = saved_forin_slots;
         st["v2_frame_ph"] = saved_v2_ph;

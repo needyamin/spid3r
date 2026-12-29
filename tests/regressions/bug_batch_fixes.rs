@@ -541,3 +541,66 @@ fn main() -> int {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bug004_json_parse_malformed_multibyte_utf8_is_catchable() {
+    let src = r#"fn main() -> int {
+    let cases = [
+        "{ب\"type\":\"vote\"}",
+        "{日本語:1}",
+        "{1:2}",
+        "{a:1}",
+        "{\"a\":1,ب:\"v\"}",
+    ];
+    let caught = 0;
+    for s in cases {
+        try {
+            let _m = json_parse(s);
+            throw "should have failed: " + s;
+        } catch (e) {
+            if string(e).contains("json_parse:") {
+                caught = caught + 1;
+            }
+        }
+    }
+    println("caught=" + string(caught));
+    return 0;
+}
+"#;
+    let out = run_both_engines("bug004_json_utf8", src, "matrix");
+    assert_eq!(out, "caught=5\n");
+
+    #[cfg(feature = "native")]
+    {
+        let dir = std::env::temp_dir().join(format!("spid3r_bug004_nat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_p = dir.join("bug004.matrix");
+        let exe_p = dir.join(if cfg!(windows) {
+            "bug004.exe"
+        } else {
+            "bug004"
+        });
+        std::fs::write(&src_p, src).unwrap();
+        let build = Command::new(sp_bin())
+            .args([
+                "build",
+                src_p.to_str().unwrap(),
+                "-o",
+                exe_p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        if build.status.success() {
+            let run = Command::new(&exe_p).output().unwrap();
+            assert!(
+                run.status.success(),
+                "bug004 native aborted/failed: status={:?} stderr={}",
+                run.status.code(),
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&run.stdout), "caught=5\n");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -230,79 +230,88 @@ fn fl_shadowed(name, scopes) {
     return false;
 }
 
-fn fl_rewrite_expr(e, prefix, top_names, scopes) {
+fn fl_rewrite_expr(e, prefix, top_names, renames, scopes) {
     let t = e[0];
     if t == "Ident" {
-        if not fl_shadowed(e[1], scopes) and top_names.has(e[1]) {
-            return [t, prefix + e[1], e[2]];
+        if not fl_shadowed(e[1], scopes) {
+            if top_names.has(e[1]) {
+                return [t, prefix + e[1], e[2]];
+            }
+            if renames.has(e[1]) {
+                return [t, renames[e[1]], e[2]];
+            }
         }
         return e;
     }
     if t == "List" {
         let items = [];
         for it in e[1] {
-            items.push(fl_rewrite_expr(it, prefix, top_names, scopes));
+            items.push(fl_rewrite_expr(it, prefix, top_names, renames, scopes));
         }
         return [t, items, e[2]];
     }
     if t == "Fn" {
-        return [t, fl_rewrite_fn_proto(e[1], prefix, top_names, scopes), e[2]];
+        return [t, fl_rewrite_fn_proto(e[1], prefix, top_names, renames, scopes), e[2]];
     }
     if t == "Unary" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "Binary" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), fl_rewrite_expr(e[3], prefix, top_names, scopes), e[4]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), fl_rewrite_expr(e[3], prefix, top_names, renames, scopes), e[4]];
     }
     if t == "Logical" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), fl_rewrite_expr(e[3], prefix, top_names, scopes), e[4]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), fl_rewrite_expr(e[3], prefix, top_names, renames, scopes), e[4]];
     }
     if t == "Assign" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), fl_rewrite_expr(e[3], prefix, top_names, scopes), e[4]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), fl_rewrite_expr(e[3], prefix, top_names, renames, scopes), e[4]];
     }
     if t == "Call" {
         // A constructor call keeps its callee (list(...) is not a module name).
         let callee = e[1];
         if not (callee[0] == "Ident" and is_constructor_name(callee[1])) {
-            callee = fl_rewrite_expr(callee, prefix, top_names, scopes);
+            callee = fl_rewrite_expr(callee, prefix, top_names, renames, scopes);
         }
         let args = [];
         for a in e[2] {
-            args.push(fl_rewrite_expr(a, prefix, top_names, scopes));
+            args.push(fl_rewrite_expr(a, prefix, top_names, renames, scopes));
         }
         return [t, callee, args, e[3]];
     }
     if t == "Method" {
         let args = [];
         for a in e[3] {
-            args.push(fl_rewrite_expr(a, prefix, top_names, scopes));
+            args.push(fl_rewrite_expr(a, prefix, top_names, renames, scopes));
         }
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), args, e[4]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), args, e[4]];
     }
     if t == "Index" {
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "FieldE" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "New" {
         // New[1] is the class-name string: same shadow-aware prefixing as an
         // Ident.
         let cls = e[1];
-        if not fl_shadowed(cls, scopes) and top_names.has(cls) {
-            cls = prefix + cls;
+        if not fl_shadowed(cls, scopes) {
+            if top_names.has(cls) {
+                cls = prefix + cls;
+            } else if renames.has(cls) {
+                cls = renames[cls];
+            }
         }
         let args = [];
         for a in e[2] {
-            args.push(fl_rewrite_expr(a, prefix, top_names, scopes));
+            args.push(fl_rewrite_expr(a, prefix, top_names, renames, scopes));
         }
         return [t, cls, args, e[3]];
     }
     if t == "Await" {
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), e[2]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), e[2]];
     }
     if t == "Spawn" {
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), e[2]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), e[2]];
     }
     if t == "SuperCall" {
         // The parent class name prefixes unconditionally when it is an own
@@ -310,31 +319,33 @@ fn fl_rewrite_expr(e, prefix, top_names, scopes) {
         let parent = e[1];
         if top_names.has(parent) {
             parent = prefix + parent;
+        } else if renames.has(parent) {
+            parent = renames[parent];
         }
         let args = [];
         for a in e[3] {
-            args.push(fl_rewrite_expr(a, prefix, top_names, scopes));
+            args.push(fl_rewrite_expr(a, prefix, top_names, renames, scopes));
         }
         return [t, parent, e[2], args, e[4]];
     }
     if t == "OptField" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "Coalesce" {
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "Propagate" {
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), e[2]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), e[2]];
     }
     if t == "NamedArg" {
-        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, scopes), e[3]];
+        return [t, e[1], fl_rewrite_expr(e[2], prefix, top_names, renames, scopes), e[3]];
     }
     if t == "IfE" {
         let els = e[3];
         if els != null {
-            els = fl_rewrite_block(els, prefix, top_names, scopes);
+            els = fl_rewrite_block(els, prefix, top_names, renames, scopes);
         }
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), fl_rewrite_block(e[2], prefix, top_names, scopes), els, e[4]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), fl_rewrite_block(e[2], prefix, top_names, renames, scopes), els, e[4]];
     }
     if t == "Match" {
         let arms = [];
@@ -344,13 +355,13 @@ fn fl_rewrite_expr(e, prefix, top_names, scopes) {
             scopes.push(arm_scope);
             let guard = arm[2];
             if guard != null {
-                guard = fl_rewrite_expr(guard, prefix, top_names, scopes);
+                guard = fl_rewrite_expr(guard, prefix, top_names, renames, scopes);
             }
-            let body = fl_rewrite_block(arm[3], prefix, top_names, scopes);
+            let body = fl_rewrite_block(arm[3], prefix, top_names, renames, scopes);
             let _p = scopes.pop();
             arms.push([arm[0], arm[1], guard, body, arm[4]]);
         }
-        return [t, fl_rewrite_expr(e[1], prefix, top_names, scopes), arms, e[3]];
+        return [t, fl_rewrite_expr(e[1], prefix, top_names, renames, scopes), arms, e[3]];
     }
     // Int / Float / Str / Bool / Null / Super: literals and bare keywords.
     return e;
@@ -371,29 +382,29 @@ fn fl_collect_pattern_bindings(p, out) {
     return;
 }
 
-fn fl_rewrite_block(b, prefix, top_names, scopes) {
+fn fl_rewrite_block(b, prefix, top_names, renames, scopes) {
     scopes.push(map());
     let stmts = [];
     for s in b[1] {
-        stmts.push(fl_rewrite_stmt_in_scope(s, prefix, top_names, scopes));
+        stmts.push(fl_rewrite_stmt_in_scope(s, prefix, top_names, renames, scopes));
     }
     let _p = scopes.pop();
     return [b[0], stmts, b[2]];
 }
 
-fn fl_rewrite_fn_proto(p, prefix, top_names, scopes) {
+fn fl_rewrite_fn_proto(p, prefix, top_names, renames, scopes) {
     let param_scope = map();
     let params = [];
     for param in p[5] {
         let d = param[3];
         if d != null {
-            d = fl_rewrite_expr(d, prefix, top_names, scopes);
+            d = fl_rewrite_expr(d, prefix, top_names, renames, scopes);
         }
         param_scope[param[1]] = 1;
         params.push([param[0], param[1], param[2], d, param[4]]);
     }
     scopes.push(param_scope);
-    let body = fl_rewrite_block(p[8], prefix, top_names, scopes);
+    let body = fl_rewrite_block(p[8], prefix, top_names, renames, scopes);
     let _ps = scopes.pop();
     // [tag, vis, is_async, is_extern, name, params, ret, type_params, body, sp]
     return [p[0], p[1], p[2], p[3], p[4], params, p[6], p[7], body, p[9]];
@@ -402,25 +413,25 @@ fn fl_rewrite_fn_proto(p, prefix, top_names, scopes) {
 // Statements INSIDE a function/block: locals insert into the current scope
 // (they shadow, so their own names are never rewritten, but their initializers
 // may reference module-level names above them).
-fn fl_rewrite_stmt_in_scope(s, prefix, top_names, scopes) {
+fn fl_rewrite_stmt_in_scope(s, prefix, top_names, renames, scopes) {
     let t = s[0];
     if t == "Fn" {
         let p = s[1];
         if p[4] != null {
             scopes[scopes.len() - 1][p[4]] = 1;
         }
-        return ["Fn", fl_rewrite_fn_proto(p, prefix, top_names, scopes), s[2]];
+        return ["Fn", fl_rewrite_fn_proto(p, prefix, top_names, renames, scopes), s[2]];
     }
     if t == "Let" {
         let v = s[4];
         if v != null {
-            v = fl_rewrite_expr(v, prefix, top_names, scopes);
+            v = fl_rewrite_expr(v, prefix, top_names, renames, scopes);
         }
         scopes[scopes.len() - 1][s[2]] = 1;
         return [t, s[1], s[2], s[3], v, s[5]];
     }
     if t == "Const" {
-        let v = fl_rewrite_expr(s[4], prefix, top_names, scopes);
+        let v = fl_rewrite_expr(s[4], prefix, top_names, renames, scopes);
         scopes[scopes.len() - 1][s[2]] = 1;
         return [t, s[1], s[2], s[3], v, s[5]];
     }
@@ -429,75 +440,75 @@ fn fl_rewrite_stmt_in_scope(s, prefix, top_names, scopes) {
         for e in s[3] {
             elifs.push(
                 ["Elif",
-                fl_rewrite_expr(e[1], prefix, top_names, scopes),
-                fl_rewrite_block(e[2], prefix, top_names, scopes)]
+                fl_rewrite_expr(e[1], prefix, top_names, renames, scopes),
+                fl_rewrite_block(e[2], prefix, top_names, renames, scopes)]
             );
         }
         let els = s[4];
         if els != null {
-            els = fl_rewrite_block(els, prefix, top_names, scopes);
+            els = fl_rewrite_block(els, prefix, top_names, renames, scopes);
         }
-        return [t, fl_rewrite_expr(s[1], prefix, top_names, scopes), fl_rewrite_block(s[2], prefix, top_names, scopes), elifs, els, s[5]];
+        return [t, fl_rewrite_expr(s[1], prefix, top_names, renames, scopes), fl_rewrite_block(s[2], prefix, top_names, renames, scopes), elifs, els, s[5]];
     }
     if t == "While" {
-        return [t, fl_rewrite_expr(s[1], prefix, top_names, scopes), fl_rewrite_block(s[2], prefix, top_names, scopes), s[3]];
+        return [t, fl_rewrite_expr(s[1], prefix, top_names, renames, scopes), fl_rewrite_block(s[2], prefix, top_names, renames, scopes), s[3]];
     }
     if t == "ForIn" {
-        let iter = fl_rewrite_expr(s[3], prefix, top_names, scopes);
+        let iter = fl_rewrite_expr(s[3], prefix, top_names, renames, scopes);
         let loop_scope = map();
         loop_scope[s[1]] = 1;
         if s[2] != null {
             loop_scope[s[2]] = 1;
         }
         scopes.push(loop_scope);
-        let body = fl_rewrite_block(s[4], prefix, top_names, scopes);
+        let body = fl_rewrite_block(s[4], prefix, top_names, renames, scopes);
         let _ls = scopes.pop();
         return [t, s[1], s[2], iter, body, s[5]];
     }
     if t == "ForC" {
         scopes.push(map());
-        let init = fl_rewrite_stmt_in_scope(s[1], prefix, top_names, scopes);
-        let cond = fl_rewrite_expr(s[2], prefix, top_names, scopes);
-        let post = fl_rewrite_expr(s[3], prefix, top_names, scopes);
-        let body = fl_rewrite_block(s[4], prefix, top_names, scopes);
+        let init = fl_rewrite_stmt_in_scope(s[1], prefix, top_names, renames, scopes);
+        let cond = fl_rewrite_expr(s[2], prefix, top_names, renames, scopes);
+        let post = fl_rewrite_expr(s[3], prefix, top_names, renames, scopes);
+        let body = fl_rewrite_block(s[4], prefix, top_names, renames, scopes);
         let _fs = scopes.pop();
         return [t, init, cond, post, body, s[5]];
     }
     if t == "Return" {
         let v = s[1];
         if v != null {
-            v = fl_rewrite_expr(v, prefix, top_names, scopes);
+            v = fl_rewrite_expr(v, prefix, top_names, renames, scopes);
         }
         return [t, v, s[2]];
     }
     if t == "BlockStmt" {
-        return [t, fl_rewrite_block(s[1], prefix, top_names, scopes), s[2]];
+        return [t, fl_rewrite_block(s[1], prefix, top_names, renames, scopes), s[2]];
     }
     if t == "ExprStmt" {
-        return [t, fl_rewrite_expr(s[1], prefix, top_names, scopes), s[2]];
+        return [t, fl_rewrite_expr(s[1], prefix, top_names, renames, scopes), s[2]];
     }
     if t == "Spawn" {
-        return [t, fl_rewrite_expr(s[1], prefix, top_names, scopes), s[2]];
+        return [t, fl_rewrite_expr(s[1], prefix, top_names, renames, scopes), s[2]];
     }
     if t == "Try" {
-        let body = fl_rewrite_block(s[1], prefix, top_names, scopes);
+        let body = fl_rewrite_block(s[1], prefix, top_names, renames, scopes);
         let cx = s[2];
         if cx != null {
             let catch_scope = map();
             catch_scope[cx[1]] = 1;
             scopes.push(catch_scope);
-            let cbody = fl_rewrite_block(cx[2], prefix, top_names, scopes);
+            let cbody = fl_rewrite_block(cx[2], prefix, top_names, renames, scopes);
             let _cs = scopes.pop();
             cx = ["Catch", cx[1], cbody, cx[3]];
         }
         let fin = s[3];
         if fin != null {
-            fin = fl_rewrite_block(fin, prefix, top_names, scopes);
+            fin = fl_rewrite_block(fin, prefix, top_names, renames, scopes);
         }
         return [t, body, cx, fin, s[4]];
     }
     if t == "Throw" {
-        return [t, fl_rewrite_expr(s[1], prefix, top_names, scopes), s[2]];
+        return [t, fl_rewrite_expr(s[1], prefix, top_names, renames, scopes), s[2]];
     }
     // Import (handled by the walker above), Interface, Enum, Yield, LetTuple:
     // passthrough — the oracle's `other => other.clone()`.
@@ -505,10 +516,10 @@ fn fl_rewrite_stmt_in_scope(s, prefix, top_names, scopes) {
 }
 
 // Top-level statements: only declarations in `top_names` get the prefix.
-fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
+fn fl_rewrite_top_stmt(s, prefix, top_names, renames, scopes) {
     let t = s[0];
     if t == "Fn" {
-        let p = fl_rewrite_fn_proto(s[1], prefix, top_names, scopes);
+        let p = fl_rewrite_fn_proto(s[1], prefix, top_names, renames, scopes);
         let name = s[1][4];
         if name != null and top_names.has(name) {
             p[4] = prefix + name;
@@ -518,7 +529,7 @@ fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
     if t == "Let" {
         let v = s[4];
         if v != null {
-            v = fl_rewrite_expr(v, prefix, top_names, scopes);
+            v = fl_rewrite_expr(v, prefix, top_names, renames, scopes);
         }
         let lname = s[2];
         if top_names.has(lname) {
@@ -527,7 +538,7 @@ fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
         return [t, s[1], lname, s[3], v, s[5]];
     }
     if t == "Const" {
-        let v = fl_rewrite_expr(s[4], prefix, top_names, scopes);
+        let v = fl_rewrite_expr(s[4], prefix, top_names, renames, scopes);
         let cname = s[2];
         if top_names.has(cname) {
             cname = prefix + cname;
@@ -540,18 +551,22 @@ fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
             cls_name = prefix + cls_name;
         }
         let parent = s[5];
-        if parent != null and top_names.has(parent) {
-            parent = prefix + parent;
+        if parent != null {
+            if top_names.has(parent) {
+                parent = prefix + parent;
+            } else if renames.has(parent) {
+                parent = renames[parent];
+            }
         }
         let methods = [];
         for m in s[9] {
-            methods.push(fl_rewrite_fn_proto(m, prefix, top_names, scopes));
+            methods.push(fl_rewrite_fn_proto(m, prefix, top_names, renames, scopes));
         }
         // [vis, name, is_abstract, abstracts, parent, interfaces,
         //  type_params, fields, methods, sp]
         return [t, s[1], cls_name, s[3], s[4], parent, s[6], s[7], s[8], methods, s[10]];
     }
-    return fl_rewrite_stmt_in_scope(s, prefix, top_names, scopes);
+    return fl_rewrite_stmt_in_scope(s, prefix, top_names, renames, scopes);
 }
 
 // ------------------------------------------------------------- bindings
@@ -559,47 +574,49 @@ fn fl_rewrite_top_stmt(s, prefix, top_names, scopes) {
 // The `alias` binding: a frozen namespace map of the module's public exports
 // (module_namespace is the shared constructor the tree/VM paths use too),
 // bound as a private const so rebinding the alias is a const violation.
-fn fl_build_namespace_const(alias, own, sp) {
+fn fl_build_namespace_const(bound_name, display_alias, mod_prefix, own, sp) {
     let args = [];
     args.push(["Str", "__spid3r_ns__", sp]);
-    args.push(["Str", alias, sp]);
+    args.push(["Str", display_alias, sp]);
     for exp in own[1] {
         args.push(["Str", exp, sp]);
-        args.push(["Ident", "__mod_" + alias + "_" + exp, sp]);
+        args.push(["Ident", mod_prefix + exp, sp]);
     }
-    return ["Const", "private", alias, null, ["Call", ["Ident", "module_namespace", sp], args, sp], sp];
+    return ["Const", "private", bound_name, null, ["Call", ["Ident", "module_namespace", sp], args, sp], sp];
 }
 
-fn fl_rewrite_type_expr(te, prefix, top_names) {
+fn fl_rewrite_type_expr(te, prefix, top_names, renames) {
     if te == null {
         return null;
     }
     let name = te[1];
     if top_names.has(name) {
         name = prefix + name;
+    } else if renames.has(name) {
+        name = renames[name];
     }
-    let arg = fl_rewrite_type_expr(te[2], prefix, top_names);
+    let arg = fl_rewrite_type_expr(te[2], prefix, top_names, renames);
     let uni = [];
     if te[4] != null {
         for u in te[4] {
-            uni.push(fl_rewrite_type_expr(u, prefix, top_names));
+            uni.push(fl_rewrite_type_expr(u, prefix, top_names, renames));
         }
     }
     return [te[0], name, arg, te[3], uni, te[5]];
 }
 
-fn fl_rewrite_extern_fn(p, prefix, top_names) {
+fn fl_rewrite_extern_fn(p, prefix, top_names, renames) {
     let params = [];
     for param in p[5] {
         params.push(
             [param[0],
             param[1],
-            fl_rewrite_type_expr(param[2], prefix, top_names),
+            fl_rewrite_type_expr(param[2], prefix, top_names, renames),
             param[3],
             param[4]]
         );
     }
-    let ret = fl_rewrite_type_expr(p[6], prefix, top_names);
+    let ret = fl_rewrite_type_expr(p[6], prefix, top_names, renames);
     return [p[0], p[1], p[2], p[3], p[4], params, ret, p[7], p[8], p[9]];
 }
 
@@ -625,8 +642,8 @@ fn fl_extern_alias_wrapper(p, prefix) {
 }
 
 // `import { a, b as c } from "m";`: bind each selected own export to its
-// local name. Consts bind as consts (frozen), everything else as lets.
-fn fl_append_selection_bindings(out, prefix, own, selections, sp) {
+// module-scoped local name. Consts bind as consts (frozen), everything else as lets.
+fn fl_append_selection_bindings(out, prefix, own, selections, renames, rkey, emitted, sp) {
     let pub_set = map();
     for pn in own[1] {
         pub_set[pn] = 1;
@@ -635,11 +652,20 @@ fn fl_append_selection_bindings(out, prefix, own, selections, sp) {
         if not own[0].has(sel[0]) and not pub_set.has(sel[0]) {
             continue;
         }
+        let loc = sel[1];
+        if renames.has(loc) {
+            loc = renames[loc];
+        }
+        let ek = rkey + "::" + loc;
+        if emitted.has(ek) {
+            continue;
+        }
+        emitted[ek] = 1;
         let target = ["Ident", prefix + sel[0], sp];
         if own[2].has(sel[0]) {
-            out.push(["Const", "private", sel[1], null, target, sp]);
+            out.push(["Const", "private", loc, null, target, sp]);
         } else {
-            out.push(["Let", "private", sel[1], null, target, sp]);
+            out.push(["Let", "private", loc, null, target, sp]);
         }
     }
     return;
@@ -659,7 +685,35 @@ fn fl_map_remove(m, key) {
     return rebuilt;
 }
 
-fn fl_flatten_stmts(stmts, importer_file, st) {
+// Allocate unique program-wide names for every aliased/selective import
+// declared directly inside an imported module (BUG-002).
+fn fl_collect_import_renames(stmts, st) {
+    let renames = map();
+    let count = 0;
+    for s in stmts {
+        if s[0] == "Import" and s[2] != null {
+            let alias = s[2];
+            let sels = fl_parse_selections(alias);
+            if sels != null {
+                for sel in sels {
+                    let loc = sel[1];
+                    if not renames.has(loc) {
+                        renames[loc] = "__ns_" + string(st["ns_counter"]) + "_" + loc;
+                        st["ns_counter"] = st["ns_counter"] + 1;
+                        count += 1;
+                    }
+                }
+            } else if not renames.has(alias) {
+                renames[alias] = "__ns_" + string(st["ns_counter"]) + "_" + alias;
+                st["ns_counter"] = st["ns_counter"] + 1;
+                count += 1;
+            }
+        }
+    }
+    return [renames, count];
+}
+
+fn fl_flatten_stmts(stmts, importer_file, st, current_renames) {
     for s in stmts {
         if s[0] != "Import" {
             st["out"].push(s);
@@ -675,64 +729,53 @@ fn fl_flatten_stmts(stmts, importer_file, st) {
             }
             let rkey = resolved.replace("\\", "/");
             let selections = fl_parse_selections(alias);
-            let sel_mode = selections != null;
-            let key = rkey;
-            if sel_mode {
-                key = rkey + "::sel::" + alias;
-            }
-            if sel_mode {
-                if st["done_sel"].has(key) {
-                    continue;
+            if not st["mod_info"].has(rkey) {
+                if st["in_progress"].has(rkey) {
+                    throw [fl_cycle_message(st["in_progress_chain"], path), sp[0], sp[1], sp[2], "semantic"];
                 }
-            } else if st["done_alias"].has(key) {
-                continue;
-            }
-            if st["in_progress"].has(rkey) {
-                throw [fl_cycle_message(st["in_progress_chain"], path), sp[0], sp[1], sp[2], "semantic"];
-            }
-            let resolved_pair = fl_load_resolved(resolved);
-            let lowered = resolved_pair[0];
-            let own = fl_own_top_decls(lowered[0]);
-            // The selection index is captured BEFORE the walk: nested aliased
-            // imports grow the counter during it, and the prefix baked into
-            // the mangled definitions must match the one the bindings below
-            // reference.
-            let sel_idx = st["sel_counter"];
-            st["sel_counter"] = st["sel_counter"] + 1;
-            let prefix = "";
-            if sel_mode {
-                prefix = "__sel_" + string(sel_idx) + "_";
-            } else {
-                prefix = "__mod_" + alias + "_";
-            }
-            st["in_progress"][rkey] = 1;
-            st["in_progress_chain"].push(resolved);
-            for ms in lowered[0] {
-                if ms[0] == "Import" {
-                    // A nested plain import flattens unprefixed into the
-                    // program: the module's own code resolves those names
-                    // globally, exactly like the tree/VM paths, and the dedup
-                    // sets make a later import of the same module a no-op.
-                    fl_flatten_stmts([ms], resolved, st);
-                } else if ms[0] == "Fn" and ms[1][3] {
-                    let rew = fl_rewrite_extern_fn(ms[1], prefix, own[0]);
-                    st["out"].push(["Fn", rew, ms[2]]);
-                    let wrap = fl_extern_alias_wrapper(rew, prefix);
-                    if wrap != null {
-                        st["out"].push(["Fn", wrap, ms[2]]);
+                let resolved_pair = fl_load_resolved(resolved);
+                let lowered = resolved_pair[0];
+                let own = fl_own_top_decls(lowered[0]);
+                // Unique canonical module prefix (BUG-002): independent of caller alias.
+                let mod_prefix = "__mod_" + string(st["mod_counter"]) + "_";
+                st["mod_counter"] = st["mod_counter"] + 1;
+                let ren_pair = fl_collect_import_renames(lowered[0], st);
+                let child_renames = ren_pair[0];
+                st["in_progress"][rkey] = 1;
+                st["in_progress_chain"].push(resolved);
+                for ms in lowered[0] {
+                    if ms[0] == "Import" {
+                        fl_flatten_stmts([ms], resolved, st, child_renames);
+                    } else if ms[0] == "Fn" and ms[1][3] {
+                        let rew = fl_rewrite_extern_fn(ms[1], mod_prefix, own[0], child_renames);
+                        st["out"].push(["Fn", rew, ms[2]]);
+                        let wrap = fl_extern_alias_wrapper(rew, mod_prefix);
+                        if wrap != null {
+                            st["out"].push(["Fn", wrap, ms[2]]);
+                        }
+                    } else {
+                        st["out"].push(fl_rewrite_top_stmt(ms, mod_prefix, own[0], child_renames, st["scopes"]));
                     }
-                } else {
-                    st["out"].push(fl_rewrite_top_stmt(ms, prefix, own[0], st["scopes"]));
                 }
+                st["in_progress"] = fl_map_remove(st["in_progress"], rkey);
+                st["in_progress_chain"].pop();
+                st["mod_info"][rkey] = [mod_prefix, own];
             }
-            st["in_progress"] = fl_map_remove(st["in_progress"], rkey);
-            st["in_progress_chain"].pop();
-            if sel_mode {
-                st["done_sel"][key] = 1;
-                fl_append_selection_bindings(st["out"], prefix, own, selections, sp);
+            let minfo = st["mod_info"][rkey];
+            let mod_prefix = minfo[0];
+            let own = minfo[1];
+            if selections != null {
+                fl_append_selection_bindings(st["out"], mod_prefix, own, selections, current_renames, rkey, st["emitted_bindings"], sp);
             } else {
-                st["done_alias"][key] = 1;
-                st["out"].push(fl_build_namespace_const(alias, own, sp));
+                let bound_name = alias;
+                if current_renames.has(alias) {
+                    bound_name = current_renames[alias];
+                }
+                let ek = rkey + "::" + bound_name;
+                if not st["emitted_bindings"].has(ek) {
+                    st["emitted_bindings"][ek] = 1;
+                    st["out"].push(fl_build_namespace_const(bound_name, alias, mod_prefix, own, sp));
+                }
             }
             continue;
         }
@@ -753,22 +796,28 @@ fn fl_flatten_stmts(stmts, importer_file, st) {
         let priv_pair = fl_own_private_decls(lowered[0]);
         let priv_names = priv_pair[0];
         let priv_count = priv_pair[1];
+        let ren_pair = fl_collect_import_renames(lowered[0], st);
+        let child_renames = ren_pair[0];
+        let ren_count = ren_pair[1];
         st["in_progress"][rkey] = 1;
         st["in_progress_chain"].push(resolved);
-        if priv_count == 0 {
-            fl_flatten_stmts(lowered[0], resolved, st);
+        if priv_count == 0 and ren_count == 0 {
+            fl_flatten_stmts(lowered[0], resolved, st, child_renames);
         } else {
-            let prefix = "__priv_" + string(st["priv_counter"]) + "_";
-            st["priv_counter"] = st["priv_counter"] + 1;
+            let prefix = "";
+            if priv_count > 0 {
+                prefix = "__priv_" + string(st["priv_counter"]) + "_";
+                st["priv_counter"] = st["priv_counter"] + 1;
+            }
             for ms in lowered[0] {
                 if ms[0] == "Import" {
-                    fl_flatten_stmts([ms], resolved, st);
+                    fl_flatten_stmts([ms], resolved, st, child_renames);
                 } else if ms[0] == "Fn" and ms[1][3] {
-                    let rew = fl_rewrite_extern_fn(ms[1], prefix, priv_names);
+                    let rew = fl_rewrite_extern_fn(ms[1], prefix, priv_names, child_renames);
                     st["out"].push(["Fn", rew, ms[2]]);
                 } else {
                     st["out"].push(
-                        fl_rewrite_top_stmt(ms, prefix, priv_names, st["scopes"])
+                        fl_rewrite_top_stmt(ms, prefix, priv_names, child_renames, st["scopes"])
                     );
                 }
             }
@@ -785,11 +834,12 @@ public fn flatten_imports(prog, importer_file) {
     let st = map();
     st["out"] = [];
     st["done_plain"] = map();
-    st["done_alias"] = map();
-    st["done_sel"] = map();
+    st["mod_info"] = map();
+    st["emitted_bindings"] = map();
     st["in_progress"] = map();
     st["in_progress_chain"] = [];
-    st["sel_counter"] = 0;
+    st["mod_counter"] = 0;
+    st["ns_counter"] = 0;
     st["priv_counter"] = 0;
     st["scopes"] = [];
     // Seeded with the program entry so element 0 is always the program: that
@@ -797,6 +847,6 @@ public fn flatten_imports(prog, importer_file) {
     let entry = importer_file;
     st["in_progress"][entry.replace("\\", "/")] = 1;
     st["in_progress_chain"].push(entry);
-    fl_flatten_stmts(prog[0], importer_file, st);
+    fl_flatten_stmts(prog[0], importer_file, st, map());
     return [st["out"]];
 }

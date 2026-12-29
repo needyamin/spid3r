@@ -64,7 +64,7 @@ Spid3r provides official cross-compilation, runtime PAL hooks, `SEC-B` signing v
 
 - Core toolchain: Stage 0 (`src/`, Rust v1.7.5) + Stage 1/2/3 self-hosted compiler (`selfhost/`, `spid3r-self`, LLVM 23.1.0 AOT).
 - Phases 0–9 + 10.2 + 11.1–11.9 closed; `10.1` release workflow awaits owner `workflow_dispatch`/tag.
-- Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`45/45` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
+- Post-Phase 11 work completed: generics (`DP-1`), WS/HTTP/tar fuzzing (`R12.2`), Tracks 1–6 speed parity, local `spid3r.ini` (`49/49` keys) + `spid3r-control.exe`, and removal of the 6 non-language subsystems listed in `removed.txt`.
 - Stale ledger rows in `docs/selfhost/SELFHOST.md` are never deleted (append-only ledger; add a correction note instead).
 - Never commit untracked build artifacts in `selfhost/` (`main_native.exe`, `llvm_min.exe`, `spid3r_main.o`).
 - **No extra root HTML files:** Do not create unrequested root HTML trackers (such as `master_plan.html` or stale `plan.html` files). Keep persistent rules and YamOS compatibility contracts in `AGENTS.md` and `.agents/rules/`.

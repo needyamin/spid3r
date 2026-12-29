@@ -1122,11 +1122,9 @@ impl Interp {
                 }
             }
         }
-        let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&mut ctx, &rfn.body, &mut slots, &fd.env, &mut poll);
         drop(slots);
-        self.release_guards(mark);
         free_local_slots(slots_vec);
         match flow {
             Flow::Value(v) => Ok(v),
@@ -1169,11 +1167,9 @@ impl Interp {
                 }
             }
         }
-        let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&mut ctx, &rfn.body, &mut slots, &fd.env, &mut poll);
         drop(slots);
-        self.release_guards(mark);
         free_local_slots(slots_vec);
         match flow {
             Flow::Value(v) => Ok(v),
@@ -1241,11 +1237,9 @@ impl Interp {
                 }
             }
         }
-        let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&mut ctx, &rfn.body, &mut slots, &fd.env, &mut poll);
         drop(slots);
-        self.release_guards(mark);
         free_local_slots(slots_vec);
         match flow {
             Flow::Value(v) => Ok(v),
@@ -1328,11 +1322,9 @@ impl Interp {
                 }
             }
         }
-        let mark = self.guard_mark();
         let mut poll = 0u32;
         let flow = self.exec_r_block(&mut inner_ctx, &ic.body, &mut inner_slots, env, &mut poll);
         drop(inner_slots);
-        self.release_guards(mark);
         self.call_stack.lock().unwrap().pop();
         self.depth.fetch_sub(1, Ordering::Relaxed);
         free_local_slots(inner_slots_vec);
@@ -1639,10 +1631,7 @@ impl Interp {
                     Err(f) => return f,
                 };
                 if c {
-                    let mark = self.guard_mark();
-                    let r = self.exec_r_block(ctx, then, slots, env, poll);
-                    self.release_guards(mark);
-                    return r;
+                    return self.exec_r_block(ctx, then, slots, env, poll);
                 }
                 for (ec, eb) in elifs {
                     let c = match self.eval_r_cond(ctx, *ec, slots, env) {
@@ -1650,17 +1639,11 @@ impl Interp {
                         Err(f) => return f,
                     };
                     if c {
-                        let mark = self.guard_mark();
-                        let r = self.exec_r_block(ctx, eb, slots, env, poll);
-                        self.release_guards(mark);
-                        return r;
+                        return self.exec_r_block(ctx, eb, slots, env, poll);
                     }
                 }
                 if let Some(eb) = els {
-                    let mark = self.guard_mark();
-                    let r = self.exec_r_block(ctx, eb, slots, env, poll);
-                    self.release_guards(mark);
-                    return r;
+                    return self.exec_r_block(ctx, eb, slots, env, poll);
                 }
                 Flow::Value(Value::Null)
             }
@@ -1682,9 +1665,7 @@ impl Interp {
                 if !c {
                     return Flow::Value(Value::Null);
                 }
-                let mark = self.guard_mark();
                 let res = self.exec_r_block(ctx, body, slots, env, poll);
-                self.release_guards(mark);
                 match res {
                     Flow::Value(_) | Flow::Continue => {}
                     Flow::Break => return Flow::Value(Value::Null),
@@ -1724,9 +1705,7 @@ impl Interp {
                             }
                         };
                         slots.set(*slot, item);
-                        let mark = self.guard_mark();
                         let res = self.exec_r_block(ctx, body, slots, env, poll);
-                        self.release_guards(mark);
                         match res {
                             Flow::Value(_) | Flow::Continue => {}
                             Flow::Break => {
@@ -1776,9 +1755,7 @@ impl Interp {
                                 }
                             };
                             slots.set(*slot, item);
-                            let mark = self.guard_mark();
                             let res = self.exec_r_block(ctx, body, slots, env, poll);
-                            self.release_guards(mark);
                             match res {
                                 Flow::Value(_) | Flow::Continue => {}
                                 Flow::Break => return Flow::Value(Value::Null),
@@ -1803,9 +1780,7 @@ impl Interp {
                         }
                     }
                     slots.set(*slot, item);
-                    let mark = self.guard_mark();
                     let res = self.exec_r_block(ctx, body, slots, env, poll);
-                    self.release_guards(mark);
                     match res {
                         Flow::Value(_) | Flow::Continue => {}
                         Flow::Break => return Flow::Value(Value::Null),
@@ -1844,9 +1819,7 @@ impl Interp {
                             return flow;
                         }
                     }
-                    let mark = self.guard_mark();
                     let body_flow = self.exec_r_block(ctx, body, slots, env, poll);
-                    self.release_guards(mark);
                     match body_flow {
                         Flow::Value(_) | Flow::Continue => {}
                         Flow::Break => return Flow::Value(Value::Null),
@@ -1875,12 +1848,7 @@ impl Interp {
             }
             RStmt::Break(_) => Flow::Break,
             RStmt::Continue(_) => Flow::Continue,
-            RStmt::Block(stmts, _) => {
-                let mark = self.guard_mark();
-                let r = self.exec_r_block(ctx, stmts, slots, env, poll);
-                self.release_guards(mark);
-                r
-            }
+            RStmt::Block(stmts, _) => self.exec_r_block(ctx, stmts, slots, env, poll),
             RStmt::Expr(eid, _) => {
                 let eid = *eid;
                 // Statement-level field assignment fast path (`self.n = self.n + 1;`):
@@ -2872,14 +2840,7 @@ impl Interp {
                             return Err(self.rt(span, "unlock takes no arguments"));
                         }
                         m.unlock();
-                        let mut guards = self.guards.lock().unwrap();
-                        for g in guards.iter_mut() {
-                            if let Some(held) = g.mutex() {
-                                if Arc::ptr_eq(held, m) {
-                                    g.disarm();
-                                }
-                            }
-                        }
+                        self.untrack_mutex_guard(m);
                         return Ok(Value::Null);
                     }
                 }
@@ -2912,15 +2873,7 @@ impl Interp {
                                 return Err(self.rt(span, "read_unlock takes no arguments"));
                             }
                             rw.read_unlock().map_err(|e| self.native_err(span, e))?;
-                            let mut guards = self.guards.lock().unwrap();
-                            for g in guards.iter_mut().rev() {
-                                if let Some(held) = g.rw_read() {
-                                    if Arc::ptr_eq(held, rw) {
-                                        g.disarm();
-                                        break;
-                                    }
-                                }
-                            }
+                            self.untrack_rw_read_guard(rw);
                             return Ok(Value::Null);
                         }
                         "write_lock" => {
@@ -2951,15 +2904,7 @@ impl Interp {
                                 return Err(self.rt(span, "write_unlock takes no arguments"));
                             }
                             rw.write_unlock().map_err(|e| self.native_err(span, e))?;
-                            let mut guards = self.guards.lock().unwrap();
-                            for g in guards.iter_mut().rev() {
-                                if let Some(held) = g.rw_write() {
-                                    if Arc::ptr_eq(held, rw) {
-                                        g.disarm();
-                                        break;
-                                    }
-                                }
-                            }
+                            self.untrack_rw_write_guard(rw);
                             return Ok(Value::Null);
                         }
                         _ => {}

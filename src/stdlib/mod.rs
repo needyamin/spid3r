@@ -5749,6 +5749,9 @@ impl JsonParser<'_, '_, '_, '_> {
         if self.pos >= self.b.len() {
             return Err("json_parse: unterminated string".to_string());
         }
+        if self.b[self.pos] != b'"' {
+            return Err(format!("json_parse: {}", self.unexpected_at()));
+        }
         self.pos += 1; // opening quote
         let start = self.pos;
         let Some(rel) = swar::find_json_escape_needed(&self.b[start..]) else {
@@ -6370,7 +6373,11 @@ mod json_char_oracle {
             }
         }
         fn parse_string(&mut self) -> Result<String, String> {
-            self.pos += 1; // opening quote
+            match self.peek() {
+                None => return Err("json_parse: unterminated string".to_string()),
+                Some('"') => self.pos += 1, // opening quote
+                other => return Err(format!("json_parse: {}", unexpected_json(other))),
+            }
             let mut out = String::new();
             loop {
                 match self.peek() {
@@ -6635,6 +6642,14 @@ mod json_byte_parity_tests {
         "TRUE",
         "\"a\tb\"",
         "{\"\\u0041\":1}",
+        // BUG-004: malformed object keys starting with multi-byte UTF-8 or non-quote ASCII
+        "{ب\"type\":\"vote\"}",
+        "{日本語:1}",
+        "{1:2}",
+        "{a:1}",
+        "{😀\"k\":1}",
+        "{\"a\":1,ب:\"v\"}",
+        "{",
     ];
 
     #[test]

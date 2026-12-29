@@ -3399,6 +3399,10 @@ pub extern "C" fn spid3r_call(
                     write_out(out, rt_throw_v2("stack overflow: call depth limit reached"));
                     return;
                 }
+                // Keep `c` (and its refcounted `env`) alive across the call in
+                // case an inner `AOT_HEAP` sweep reclaims the caller's closure
+                // slot while `c.code` is still executing (`BUG-003`).
+                let c = std::sync::Arc::clone(c);
                 let mut res = ValueV2::NULL;
                 // SAFETY: `c.code` is a compiled Spid3r function pointer with matching ABI.
                 unsafe { (c.code)(&mut res, c.env, argc, argv) };
@@ -3534,6 +3538,8 @@ fn spid3r_call_inner_dispatch(
         if !enter_call() {
             return rt_throw_v2("stack overflow: call depth limit reached");
         }
+        // Keep `c` (and its refcounted `env`) alive across the call (`BUG-003`).
+        let c = std::sync::Arc::clone(c);
         let mut out = ValueV2::NULL;
         // SAFETY: `c.code` is a compiled Spid3r function pointer with matching ABI.
         unsafe { (c.code)(&mut out, c.env, argc, argv) };
@@ -3668,6 +3674,11 @@ fn make_fn_inner(
         min_arity,
         code,
         env,
+        env_drop: if env.is_null() {
+            None
+        } else {
+            Some(drop_closure_env)
+        },
     })))
 }
 
@@ -4380,6 +4391,17 @@ fn spid3r_method_inner(
         }
         // SAFETY: AOT codegen passes a valid argv array of length argc containing initialized ValueV2 pointers.
         let args = unsafe { args_vec(argc, argv) };
+        // Track explicit mutex/rwlock guards per AOT task so locks held across
+        // helper functions stay locked until explicit unlock or task exit (`OBS-003`).
+        if let Some(res) = aot_try_lock_method(object, name_ref.as_ref(), &args) {
+            return match res {
+                Ok(v) => from_value_v2(v),
+                Err(msg) => match crate::sched::take_error_thrown() {
+                    Some(v) => rt_throw_value_v2(v),
+                    None => rt_throw_v2(&msg),
+                },
+            };
+        }
         return match collections::call_method_host(
             &mut NativeCallbackHost,
             object,
@@ -7463,12 +7485,15 @@ pub extern "C" fn spid3r_forin_end(iter: *mut c_void) {
 }
 
 /// A heap slot holding a `Mutex<Value>`; captured variables live in one of
-/// these so closures share the exact same cell safely across threads without
-/// holding raw `AOT_HEAP` pointers (DP-1 / RT-2).
+/// these behind an `Arc<UpvalueSlot>` so closures share the exact same cell
+/// safely across threads and release it as soon as both the owning frame and
+/// every capturing closure drop (`BUG-003` / `OBS-004`).
 pub struct UpvalueSlot {
     pub value: Mutex<Value>,
 }
 
+/// Allocate a refcounted `UpvalueSlot` with strong count 1 (owned by the frame
+/// slot or by the caller of `spid3r_cell_new`).
 #[no_mangle]
 pub extern "C" fn spid3r_cell_new(initial: *const ValueV2) -> *mut UpvalueSlot {
     let v = if initial.is_null() {
@@ -7476,9 +7501,23 @@ pub extern "C" fn spid3r_cell_new(initial: *const ValueV2) -> *mut UpvalueSlot {
     } else {
         to_owned_v2(initial)
     };
-    Box::into_raw(Box::new(UpvalueSlot {
+    std::sync::Arc::into_raw(std::sync::Arc::new(UpvalueSlot {
         value: Mutex::new(v),
-    }))
+    })) as *mut UpvalueSlot
+}
+
+/// Decrement the refcount of a `spid3r_cell_new` cell, dropping it when the
+/// last frame or closure reference is released (`BUG-003` / `OBS-004`).
+#[no_mangle]
+pub extern "C" fn spid3r_cell_release(cell: *mut UpvalueSlot) {
+    if !cell.is_null() {
+        // SAFETY: `cell` originated from `Arc::into_raw` in `spid3r_cell_new`
+        // (or `Arc::increment_strong_count` in `spid3r_env_set_slot`) and each
+        // release balances one ownership edge.
+        unsafe {
+            let _ = std::sync::Arc::from_raw(cell);
+        }
+    }
 }
 
 #[no_mangle]
@@ -7486,7 +7525,7 @@ pub extern "C" fn spid3r_cell_get(out: *mut ValueV2, cell: *mut UpvalueSlot) {
     if cell.is_null() {
         abort("native runtime: null upvalue cell");
     }
-    // SAFETY: `cell` was created by `spid3r_cell_new` and lives for process lifetime.
+    // SAFETY: `cell` is a live `Arc<UpvalueSlot>` held by the active frame or closure env.
     let v = unsafe { (*cell).value.lock().unwrap().clone() };
     write_out(out, from_value_v2(v));
 }
@@ -7497,7 +7536,7 @@ pub extern "C" fn spid3r_cell_set(cell: *mut UpvalueSlot, v: *const ValueV2) {
         abort("native runtime: null upvalue cell");
     }
     let val = to_owned_v2(v);
-    // SAFETY: `cell` was created by `spid3r_cell_new` and lives for process lifetime.
+    // SAFETY: `cell` is a live `Arc<UpvalueSlot>` held by the active frame or closure env.
     unsafe {
         *(*cell).value.lock().unwrap() = val;
     }
@@ -7507,12 +7546,31 @@ pub extern "C" fn spid3r_cell_set(cell: *mut UpvalueSlot, v: *const ValueV2) {
 ///
 /// Layout (private to this module): slot 0 holds the element count as a raw
 /// integer, followed by `count` cell pointers. The header lets `spid3r_env_slot`
-/// bounds-check an index instead of trusting generated code (audit A-12).
+/// bounds-check an index instead of trusting generated code (audit A-12), and
+/// lets `drop_closure_env` release every cell's `Arc` ref and free the slice
+/// when the owning `CompiledFn` drops (`BUG-003`).
 #[no_mangle]
 pub extern "C" fn spid3r_env_alloc(count: usize) -> *mut c_void {
     let mut boxed = vec![std::ptr::null_mut::<UpvalueSlot>(); count + 1].into_boxed_slice();
     boxed[0] = count as *mut UpvalueSlot;
     Box::into_raw(boxed) as *mut c_void
+}
+
+/// Release every `Arc<UpvalueSlot>` stored in a closure environment and free
+/// the environment slice itself. Called from `CompiledFn::drop` (`BUG-003`).
+unsafe fn drop_closure_env(env: *mut c_void) {
+    if env.is_null() {
+        return;
+    }
+    let arr = env as *mut *mut UpvalueSlot;
+    let count = *arr as usize;
+    for i in 0..count {
+        let cell = *arr.add(i + 1);
+        if !cell.is_null() {
+            let _ = std::sync::Arc::from_raw(cell);
+        }
+    }
+    let _ = Box::from_raw(std::ptr::slice_from_raw_parts_mut(arr, count + 1));
 }
 
 /// Number of slots in an environment array (the header written by
@@ -7527,7 +7585,7 @@ pub extern "C" fn spid3r_env_slot(env: *mut c_void, index: usize) -> *mut Upvalu
     if env.is_null() {
         abort("native runtime: null closure environment");
     }
-    // SAFETY: env is a valid closure environment header allocated by spid3r_env_new; index is bounds-checked before deref.
+    // SAFETY: env is a valid closure environment header allocated by spid3r_env_alloc; index is bounds-checked before deref.
     unsafe {
         if index >= env_len(env) {
             abort("native runtime: closure environment index out of range");
@@ -7537,7 +7595,8 @@ pub extern "C" fn spid3r_env_slot(env: *mut c_void, index: usize) -> *mut Upvalu
     }
 }
 
-/// Write a cell pointer into an environment slot (closure capture).
+/// Write a cell pointer into an environment slot (closure capture), retaining
+/// an `Arc` strong reference owned by the environment (`BUG-003`).
 #[no_mangle]
 pub extern "C" fn spid3r_env_set_slot(env: *mut c_void, index: usize, cell: *mut UpvalueSlot) {
     if env.is_null() {
@@ -7546,13 +7605,186 @@ pub extern "C" fn spid3r_env_set_slot(env: *mut c_void, index: usize, cell: *mut
     if cell.is_null() {
         abort("native runtime: captured a null upvalue cell");
     }
-    // SAFETY: env is a valid closure environment header allocated by spid3r_env_new; index is bounds-checked before deref.
+    // SAFETY: env is a valid closure environment header allocated by spid3r_env_alloc;
+    // index is bounds-checked before deref, and `cell` is a live `Arc<UpvalueSlot>`.
     unsafe {
         if index >= env_len(env) {
             abort("native runtime: closure environment index out of range");
         }
         let arr = env as *mut *mut UpvalueSlot;
-        *arr.add(index + 1) = cell;
+        let slot = arr.add(index + 1);
+        let old = *slot;
+        std::sync::Arc::increment_strong_count(cell);
+        *slot = cell;
+        if !old.is_null() {
+            let _ = std::sync::Arc::from_raw(old);
+        }
+    }
+}
+
+thread_local! {
+    /// Task-owned explicit mutex/rwlock guards for AOT tasks (`OBS-003`).
+    static AOT_TASK_GUARDS: RefCell<Vec<crate::sched::MutexGuardToken>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn aot_release_task_guards() {
+    let _ = AOT_TASK_GUARDS.try_with(|g| {
+        if let Ok(mut guards) = g.try_borrow_mut() {
+            guards.clear();
+        }
+    });
+}
+
+fn aot_try_lock_method(obj: &Value, name: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    match obj {
+        Value::MutexVal(m) => match name {
+            "lock" => {
+                if !args.is_empty() {
+                    return Some(Err("lock takes no arguments".to_string()));
+                }
+                match m.lock() {
+                    Ok(v) => {
+                        AOT_TASK_GUARDS.with(|g| {
+                            g.borrow_mut()
+                                .push(crate::sched::MutexGuardToken::new(m.clone()));
+                        });
+                        Some(Ok(v))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            "unlock" => {
+                if !args.is_empty() {
+                    return Some(Err("unlock takes no arguments".to_string()));
+                }
+                m.unlock();
+                AOT_TASK_GUARDS.with(|g| {
+                    let mut guards = g.borrow_mut();
+                    let mut i = guards.len();
+                    while i > 0 {
+                        i -= 1;
+                        if guards[i]
+                            .mutex()
+                            .is_some_and(|held| std::sync::Arc::ptr_eq(held, m))
+                        {
+                            guards[i].disarm();
+                            guards.swap_remove(i);
+                        }
+                    }
+                });
+                Some(Ok(Value::Null))
+            }
+            _ => None,
+        },
+        Value::RwLockVal(rw) => match name {
+            "read_lock" => {
+                if !args.is_empty() {
+                    return Some(Err("read_lock takes no arguments".to_string()));
+                }
+                match rw.read_lock() {
+                    Ok(v) => {
+                        AOT_TASK_GUARDS.with(|g| {
+                            g.borrow_mut()
+                                .push(crate::sched::MutexGuardToken::new_rw_read(rw.clone()));
+                        });
+                        Some(Ok(v))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            "try_read_lock" => {
+                if !args.is_empty() {
+                    return Some(Err("try_read_lock takes no arguments".to_string()));
+                }
+                let ok = rw.try_read_lock();
+                if ok {
+                    AOT_TASK_GUARDS.with(|g| {
+                        g.borrow_mut()
+                            .push(crate::sched::MutexGuardToken::new_rw_read(rw.clone()));
+                    });
+                }
+                Some(Ok(Value::Bool(ok)))
+            }
+            "read_unlock" => {
+                if !args.is_empty() {
+                    return Some(Err("read_unlock takes no arguments".to_string()));
+                }
+                match rw.read_unlock() {
+                    Ok(()) => {
+                        AOT_TASK_GUARDS.with(|g| {
+                            let mut guards = g.borrow_mut();
+                            for i in (0..guards.len()).rev() {
+                                if guards[i]
+                                    .rw_read()
+                                    .is_some_and(|held| std::sync::Arc::ptr_eq(held, rw))
+                                {
+                                    guards[i].disarm();
+                                    guards.swap_remove(i);
+                                    break;
+                                }
+                            }
+                        });
+                        Some(Ok(Value::Null))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            "write_lock" => {
+                if !args.is_empty() {
+                    return Some(Err("write_lock takes no arguments".to_string()));
+                }
+                match rw.write_lock() {
+                    Ok(v) => {
+                        AOT_TASK_GUARDS.with(|g| {
+                            g.borrow_mut()
+                                .push(crate::sched::MutexGuardToken::new_rw_write(rw.clone()));
+                        });
+                        Some(Ok(v))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            "try_write_lock" => {
+                if !args.is_empty() {
+                    return Some(Err("try_write_lock takes no arguments".to_string()));
+                }
+                let ok = rw.try_write_lock();
+                if ok {
+                    AOT_TASK_GUARDS.with(|g| {
+                        g.borrow_mut()
+                            .push(crate::sched::MutexGuardToken::new_rw_write(rw.clone()));
+                    });
+                }
+                Some(Ok(Value::Bool(ok)))
+            }
+            "write_unlock" => {
+                if !args.is_empty() {
+                    return Some(Err("write_unlock takes no arguments".to_string()));
+                }
+                match rw.write_unlock() {
+                    Ok(()) => {
+                        AOT_TASK_GUARDS.with(|g| {
+                            let mut guards = g.borrow_mut();
+                            for i in (0..guards.len()).rev() {
+                                if guards[i]
+                                    .rw_write()
+                                    .is_some_and(|held| std::sync::Arc::ptr_eq(held, rw))
+                                {
+                                    guards[i].disarm();
+                                    guards.swap_remove(i);
+                                    break;
+                                }
+                            }
+                        });
+                        Some(Ok(Value::Null))
+                    }
+                    Err(e) => Some(Err(e)),
+                }
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -7737,6 +7969,7 @@ pub extern "C" fn spid3r_class_add_method(
         min_arity,
         code,
         env: std::ptr::null_mut(),
+        env_drop: None,
     });
     class_mut(class)
         .methods
@@ -7760,6 +7993,7 @@ pub extern "C" fn spid3r_class_set_ctor(
         min_arity,
         code,
         env: std::ptr::null_mut(),
+        env_drop: None,
     });
     c.ctor = Some(f);
 }
@@ -7949,30 +8183,22 @@ fn run_program(entry: extern "C" fn(*mut ValueV2)) -> i32 {
         }
         None => 0,
     };
+    // Release any mutex/rwlock forgotten by `main` before waiting on spawned
+    // tasks (`OBS-003`).
+    aot_release_task_guards();
     crate::sched::finish_aot_at_exit();
     let _ = std::io::stdout().flush();
     code
 }
-
-#[derive(Clone, Copy)]
-struct SendCfn {
-    code: unsafe extern "C" fn(*mut ValueV2, *mut c_void, usize, *const *const ValueV2),
-    env: *mut c_void,
-}
-unsafe impl Send for SendCfn {}
 
 #[no_mangle]
 pub extern "C" fn spid3r_spawn(out: *mut ValueV2, f: *const ValueV2) {
     crate::value::mark_multithreaded();
     let v = match to_owned_v2(f) {
         Value::Cfn(c) => {
-            let cfn = SendCfn {
-                code: c.code,
-                env: c.env,
-            };
             let sched = Scheduler::shared();
             let handle = sched.spawn_job(Box::new(move || {
-                let cfn = cfn;
+                let cfn = c;
                 let argv: [*const ValueV2; 0] = [];
                 let mut r = ValueV2::NULL;
                 let r_ptr: *mut ValueV2 = &mut r;
@@ -8000,6 +8226,11 @@ pub extern "C" fn spid3r_spawn(out: *mut ValueV2, f: *const ValueV2) {
                         }
                     }
                 };
+                // Drop closure `cfn` so its captured `UpvalueSlot` refs release
+                // immediately on task exit (`BUG-003`), then release any mutex/
+                // rwlock forgotten by this task (`OBS-003`) before `join()` wakes.
+                drop(cfn);
+                aot_release_task_guards();
                 // Reclaim thread-local AOT_HEAP / AOT_ROPE objects from the
                 // completed task now that its return/thrown value is owned and
                 // ROOT_FRAMES is empty on this worker thread.
@@ -9020,6 +9251,37 @@ mod tests {
         let mut out = ValueV2::NULL;
         spid3r_cell_get(&mut out, cell);
         assert!(matches!(owned(out), Value::Int(2)));
+        spid3r_cell_release(cell);
+    }
+
+    #[test]
+    fn closure_env_releases_upvalue_cells_on_drop() {
+        let cell = spid3r_cell_new(&ValueV2::from_int(7));
+        // SAFETY: `cell` is a live `Arc<UpvalueSlot>` created by `spid3r_cell_new`.
+        let weak = unsafe {
+            let arc = std::sync::Arc::from_raw(cell);
+            let w = std::sync::Arc::downgrade(&arc);
+            let _ = std::sync::Arc::into_raw(arc);
+            w
+        };
+        let env = spid3r_env_alloc(1);
+        spid3r_env_set_slot(env, 0, cell);
+        // Frame releases its ref; closure env still keeps the cell alive.
+        spid3r_cell_release(cell);
+        assert_eq!(weak.strong_count(), 1);
+        unsafe extern "C" fn dummy(
+            _out: *mut ValueV2,
+            _env: *mut c_void,
+            _argc: usize,
+            _argv: *const *const ValueV2,
+        ) {
+        }
+        let _cfn = make_fn_inner(c"dummy".as_ptr(), 0, 0, dummy as *const c_void, env);
+        // Unrooted `Value::Cfn` slab slot is reclaimed by `sweep_aot_heap_now`,
+        // dropping `CompiledFn` -> `drop_closure_env` -> `Arc<UpvalueSlot>`.
+        assert_eq!(weak.strong_count(), 1);
+        sweep_aot_heap_now();
+        assert_eq!(weak.strong_count(), 0);
     }
 
     #[test]
